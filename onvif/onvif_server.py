@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-USB Camera Simulator - ONVIF Profile S 设备端
+CamSimGBS - ONVIF Profile S 设备端
 
 把 MediaMTX 的 RTSP 流包装成一台标准 ONVIF 网络摄像机：
   - HTTP SOAP:  /onvif/device_service , /onvif/media_service
@@ -856,7 +856,7 @@ def dispatch(action: str, body: str, path: str = "") -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "USBCam-ONVIF/1.0"
+    server_version = "CamSimGBS-ONVIF/1.0"
     protocol_version = "HTTP/1.1"
 
     def _read_body(self) -> str:
@@ -1019,7 +1019,7 @@ def discovery_worker():
 def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     print("=" * 62)
-    print(" USB Camera ONVIF Simulator (Profile S)")
+    print(" CamSimGBS ONVIF Simulator (Profile S)")
     print(f" 设备      : {DEV.get('name', 'USB Camera')} / {DEV.get('model', 'USB-CAM-1080P')}")
     print(f" 本机 IP   : {IP}")
     print(f" 设备服务  : {DEVICE_SERVICE}")

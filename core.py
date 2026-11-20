@@ -288,6 +288,10 @@ def start_service(name):
         if not tcp_open(8000):
             spawn("onvif", [sys.executable, "-u", "onvif/onvif_server.py"])
     elif name == "gb28181":
+        # 15090 被残留进程占用但没有本地控制口时，先清理再启动
+        if udp_listening(15090) and not tcp_open(15091, timeout=0.2):
+            kill_port(15090, "UDP")
+            time.sleep(0.3)
         if not udp_listening(15090):
             spawn("gb28181", [sys.executable, "-u", "gb28181/device.py"])
     else:
@@ -400,7 +404,7 @@ def status(force=False):
                 "url": f"http://{IP}:8000/onvif/device_service",
             },
             "gb28181": {
-                "running": udp_listening(15090),
+                "running": udp_listening(15090) and tcp_open(15091, timeout=0.2),
                 "registered": registered,
                 "local_port": dev.get("local_port", 15090),
                 "server": f"{server.get('ip', '')}:{server.get('port', '')}",
@@ -537,7 +541,7 @@ def traffic(force=False):
             "key": "gb28181",
             "name": "GB28181",
             "route": "SIP + PS/RTP",
-            "running": udp_listening(15090),
+            "running": udp_listening(15090) and tcp_open(15091, timeout=0.2),
             "active": gb_up > 0 or gb_down > 0,
             "up_bps": gb_up,
             "down_bps": gb_down,

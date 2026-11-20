@@ -4,11 +4,11 @@
 $ErrorActionPreference = "Stop"
 
 $rules = @(
-    @{ Name = "USBCamSim-RTSP";      Proto = "TCP"; Ports = "8554" },
-    @{ Name = "USBCamSim-ONVIF";     Proto = "TCP"; Ports = "8000" },
-    @{ Name = "USBCamSim-ONVIF-Disc";Proto = "UDP"; Ports = "3702" },
-    @{ Name = "USBCamSim-GB28181";   Proto = "UDP"; Ports = "15090" },
-    @{ Name = "USBCamSim-GB28181-RTP";Proto = "UDP"; Ports = "30000-30100" }
+    @{ Name = "CamSimGBS-RTSP";      Proto = "TCP"; Ports = "8554" },
+    @{ Name = "CamSimGBS-ONVIF";     Proto = "TCP"; Ports = "8000" },
+    @{ Name = "CamSimGBS-ONVIF-Disc";Proto = "UDP"; Ports = "3702" },
+    @{ Name = "CamSimGBS-GB28181";   Proto = "UDP"; Ports = "15090" },
+    @{ Name = "CamSimGBS-GB28181-RTP";Proto = "UDP"; Ports = "30000-30100" }
 )
 
 foreach ($r in $rules) {

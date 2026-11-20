@@ -223,7 +223,7 @@ class Tray:
         self._old = self.user32.SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self._proc)
         if not self._old:
             raise OSError("SetWindowLongPtr failed")
-        self.tip = "USB Camera Simulator"
+        self.tip = "CamSimGBS"
 
     def _top_hwnd(self):
         hwnd = self.root.winfo_id()

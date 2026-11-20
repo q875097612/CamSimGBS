@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-USB Camera Simulator - GB/T 28181 设备端（IPC 模拟）
+CamSimGBS - GB/T 28181 设备端（IPC 模拟）
 
 实现内容：
   - SIP REGISTER（Digest 认证）+ 周期刷新
@@ -86,7 +86,7 @@ GB_VER = "3.0" if PROTOCOL_VERSION == "2022" else "2.0"
 XML_CHARSET = "GB18030" if PROTOCOL_VERSION == "2022" else "GB2312"
 XML_HEAD = f'<?xml version="1.0" encoding="{XML_CHARSET}"?>\r\n'
 
-UA = "USB-Camera-Simulator/1.0"
+UA = "CamSimGBS/1.0"
 
 # GB28181 平台下发云台时与本地控制口共用同一个状态机
 PTZ = PtzController(os.path.join(RUNTIME_DIR, "gb_ptz.json"))

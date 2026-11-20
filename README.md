@@ -1,4 +1,4 @@
-# USB Camera Simulator
+# CamSimGBS
 
 把一只普通 USB 摄像头（`1080P USB Camera`）模拟成标准安防设备，同时提供 **RTSP / ONVIF / GB28181** 三种接入方式，用于对接 EasyNVR 等上级汇聚平台做联调。
 

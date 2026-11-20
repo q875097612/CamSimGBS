@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""USB Camera Simulator 桌面客户端。
+"""CamSimGBS 桌面客户端。
 
 唯一入口，所有日常操作都在这里完成：
   - 概览：三协议状态、单行启停、全部启停
@@ -213,7 +213,7 @@ class App:
         self.traffic = None
         self.traffic_hist = []
 
-        root.title("USB Camera Simulator")
+        root.title("CamSimGBS")
         root.configure(bg=BG)
         root.geometry(f"{S(920)}x{S(640)}")
         root.minsize(S(820), S(560))
@@ -291,7 +291,7 @@ class App:
         icon.create_oval(4 * k, 9 * k, 8 * k, 13 * k, outline=TEXT,
                          width=max(1, S(1.2)))
 
-        tk.Label(brand, text="Camera Sim", bg=SIDEBAR, fg=TEXT,
+        tk.Label(brand, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
                  font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(S(8), S(0)))
         tk.Label(brand, text="v1.0", bg=SIDEBAR, fg=MUTED,
                  font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)), pady=(S(3), S(0)))
@@ -1449,9 +1449,9 @@ class App:
         self.side_state.config(text=f"{running}/3 运行中" if running else "全部已停止",
                                fg=OK if running == 3 else MUTED)
         self.side_ip.config(text=ip)
-        self.root.title(f"USB Camera Simulator — {running}/3 运行中")
+        self.root.title(f"CamSimGBS — {running}/3 运行中")
         if self.tray:
-            tip = f"USB Camera Simulator — {running}/3 运行中"
+            tip = f"CamSimGBS — {running}/3 运行中"
             if tip != self._last_tip:
                 self.tray.set_tip(tip)
                 self._last_tip = tip
@@ -1688,7 +1688,7 @@ def main():
     if lock is None:
         root = tk.Tk()
         root.withdraw()
-        messagebox.showinfo("USB Camera Simulator", "已有一个模拟器窗口在运行。")
+        messagebox.showinfo("CamSimGBS", "已有一个模拟器窗口在运行。")
         return
 
     enable_dpi_awareness()
