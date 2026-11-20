@@ -12,6 +12,7 @@
 只用标准库 tkinter，不引入第三方依赖。
 """
 
+import ctypes
 import json
 import os
 import queue
@@ -32,6 +33,30 @@ LOG_DIR = os.path.join(ROOT, "logs")
 CONSOLE = "http://127.0.0.1:8090"
 LOCK_PORT = 8091
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+DPI_SCALE = 1.0
+
+
+def enable_dpi_awareness():
+    """声明 DPI 感知，避免 Windows 把整个窗口按位图拉伸导致文字模糊。"""
+    global DPI_SCALE
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        DPI_SCALE = ctypes.windll.user32.GetDpiForSystem() / 96.0
+    except Exception:  # noqa: BLE001
+        DPI_SCALE = 1.0
+
+
+def S(value):
+    return int(round(value * DPI_SCALE))
 
 # 配色
 BG = "#ffffff"
@@ -203,12 +228,15 @@ class App:
         self.preview_q = queue.Queue(maxsize=2)
         self.preview_img = None
         self.preview_on = False
+        self.minimized = False
 
         root.title("USB Camera Simulator")
         root.configure(bg=BG)
-        root.geometry("920x640")
-        root.minsize(820, 560)
+        root.geometry(f"{S(920)}x{S(640)}")
+        root.minsize(S(820), S(560))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Unmap>", self._on_unmap)
+        root.bind("<Map>", self._on_map)
 
         self._build()
         self._center()
@@ -220,16 +248,34 @@ class App:
 
     def _center(self):
         self.root.update_idletasks()
-        w, h = 920, 640
+        w, h = S(920), S(640)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(20, (sh - h) // 3)}")
+
+    def _on_unmap(self, event):
+        if event.widget is self.root:
+            self.minimized = True
+
+    def _on_map(self, event):
+        if event.widget is self.root:
+            self.minimized = False
+            self.root.after(120, self._repaint)
+
+    def _repaint(self):
+        """窗口从最小化恢复后强制重绘，避免残留黑块。"""
+        try:
+            self.root.update_idletasks()
+            for child in self.root.winfo_children():
+                child.update_idletasks()
+        except tk.TclError:
+            pass
 
     def _build(self):
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True)
 
-        self.sidebar = tk.Frame(body, bg=SIDEBAR, width=180)
+        self.sidebar = tk.Frame(body, bg=SIDEBAR, width=S(180))
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
         tk.Frame(body, bg=LINE, width=1).pack(side="left", fill="y")
@@ -243,20 +289,24 @@ class App:
 
     def _build_sidebar(self):
         brand = tk.Frame(self.sidebar, bg=SIDEBAR)
-        brand.pack(fill="x", padx=16, pady=(18, 22))
+        brand.pack(fill="x", padx=S(16), pady=(S(18), S(22)))
 
-        icon = tk.Canvas(brand, width=22, height=22, bg=SIDEBAR,
+        size = S(22)
+        k = size / 22.0
+        icon = tk.Canvas(brand, width=size, height=size, bg=SIDEBAR,
                          highlightthickness=0, bd=0)
         icon.pack(side="left")
-        icon.create_rectangle(1, 6, 14, 17, outline=TEXT, width=1.6)
-        icon.create_polygon(14, 9, 20, 5, 20, 18, 14, 14, outline=TEXT,
-                            width=1.6, fill="")
-        icon.create_oval(4, 9, 8, 13, outline=TEXT, width=1.2)
+        line = max(1, S(1.6))
+        icon.create_rectangle(1 * k, 6 * k, 14 * k, 17 * k, outline=TEXT, width=line)
+        icon.create_polygon(14 * k, 9 * k, 20 * k, 5 * k, 20 * k, 18 * k,
+                            14 * k, 14 * k, outline=TEXT, width=line, fill="")
+        icon.create_oval(4 * k, 9 * k, 8 * k, 13 * k, outline=TEXT,
+                         width=max(1, S(1.2)))
 
         tk.Label(brand, text="Camera Sim", bg=SIDEBAR, fg=TEXT,
-                 font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(8, 0))
+                 font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(S(8), S(0)))
         tk.Label(brand, text="v1.0", bg=SIDEBAR, fg=MUTED,
-                 font=(FONT, 8)).pack(side="left", padx=(4, 0), pady=(3, 0))
+                 font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)), pady=(S(3), S(0)))
 
         self.nav = {}
         nav_items = [
@@ -272,7 +322,7 @@ class App:
             bar = tk.Frame(item, width=3, bg=SIDEBAR)
             bar.pack(side="left", fill="y")
             lbl = tk.Label(item, text=label, bg=SIDEBAR, fg=TEXT, anchor="w",
-                           font=(FONT, 10), padx=14, pady=8, cursor="hand2")
+                           font=(FONT, 10), padx=S(14), pady=S(8), cursor="hand2")
             lbl.pack(side="left", fill="x", expand=True)
             for widget in (item, lbl):
                 widget.bind("<Button-1>", lambda e, n=name: self.show_page(n))
@@ -281,13 +331,13 @@ class App:
             self.nav[name] = {"frame": item, "bar": bar, "label": lbl}
 
         footer = tk.Frame(self.sidebar, bg=SIDEBAR)
-        footer.pack(side="bottom", fill="x", padx=16, pady=14)
+        footer.pack(side="bottom", fill="x", padx=S(16), pady=S(14))
         self.side_state = tk.Label(footer, text="连接中…", bg=SIDEBAR, fg=MUTED,
                                    font=(FONT, 8), anchor="w")
         self.side_state.pack(fill="x")
         self.side_ip = tk.Label(footer, text="", bg=SIDEBAR, fg=MUTED,
                                 font=(MONO, 8), anchor="w")
-        self.side_ip.pack(fill="x", pady=(2, 0))
+        self.side_ip.pack(fill="x", pady=(S(2), S(0)))
 
     def _nav_hover(self, name, on):
         if name == self.page:
@@ -334,7 +384,7 @@ class App:
     def _page(self):
         page = tk.Frame(self.content, bg=BG)
         inner = tk.Frame(page, bg=BG)
-        inner.pack(fill="both", expand=True, padx=24, pady=20)
+        inner.pack(fill="both", expand=True, padx=S(24), pady=S(20))
         page.inner = inner
         return page
 
@@ -343,12 +393,12 @@ class App:
                  anchor="w").pack(fill="x")
         if sub:
             tk.Label(parent, text=sub, bg=BG, fg=MUTED, font=(FONT, 9),
-                     anchor="w").pack(fill="x", pady=(3, 0))
+                     anchor="w").pack(fill="x", pady=(S(3), S(0)))
 
     def _card(self, parent, pady=(14, 0)):
         card = tk.Frame(parent, bg=CARD, highlightbackground=LINE,
                         highlightthickness=1, bd=0)
-        card.pack(fill="x", pady=pady)
+        card.pack(fill="x", pady=(S(pady[0]), S(pady[1])))
         return card
 
     def _button(self, parent, text, cmd, primary=False, width=None):
@@ -359,7 +409,7 @@ class App:
             activebackground="#255a91" if primary else "#eef1f4",
             activeforeground="#ffffff" if primary else TEXT,
             highlightbackground=LINE, highlightthickness=0 if primary else 1,
-            padx=14, pady=5, cursor="hand2", font=(FONT, 9),
+            padx=S(14), pady=S(5), cursor="hand2", font=(FONT, 9),
             width=width,
         )
 
@@ -372,19 +422,19 @@ class App:
 
         card = self._card(p)
         grid = tk.Frame(card, bg=CARD)
-        grid.pack(fill="x", padx=16, pady=12)
+        grid.pack(fill="x", padx=S(16), pady=S(12))
         grid.columnconfigure(3, weight=1)
 
         self.svc_rows = {}
         for idx, key in enumerate(("rtsp", "onvif", "gb28181")):
             if idx:
-                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
+                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
             name, desc = SERVICE_META[key]
             dot = tk.Label(grid, text="●", bg=CARD, fg=IDLE, font=("Segoe UI", 11))
-            dot.grid(row=idx, column=0, sticky="w", pady=7)
+            dot.grid(row=idx, column=0, sticky="w", pady=S(7))
 
             box = tk.Frame(grid, bg=CARD)
-            box.grid(row=idx, column=1, sticky="w", padx=(8, 18))
+            box.grid(row=idx, column=1, sticky="w", padx=(S(8), S(18)))
             tk.Label(box, text=name, bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
                      anchor="w").pack(anchor="w")
             tk.Label(box, text=desc, bg=CARD, fg=MUTED, font=(FONT, 8),
@@ -396,7 +446,7 @@ class App:
 
             detail = tk.Label(grid, text="", bg=CARD, fg=MUTED, anchor="w",
                               font=(MONO, 8))
-            detail.grid(row=idx, column=3, sticky="we", padx=(4, 12))
+            detail.grid(row=idx, column=3, sticky="we", padx=(S(4), S(12)))
 
             btn = tk.Button(
                 grid, text="启动", width=5, relief="flat", bd=0, bg=CARD,
@@ -409,32 +459,32 @@ class App:
                                   "btn": btn}
 
         actions = tk.Frame(p, bg=BG)
-        actions.pack(fill="x", pady=(14, 0))
+        actions.pack(fill="x", pady=(S(14), S(0)))
         self.btn_start_all = self._button(actions, "启动全部", self.on_start_all, primary=True)
         self.btn_start_all.pack(side="left")
         self.btn_stop_all = self._button(actions, "停止全部", self.on_stop_all)
-        self.btn_stop_all.pack(side="left", padx=8)
+        self.btn_stop_all.pack(side="left", padx=S(8))
         self._button(actions, "打开网页控制台", lambda: self.open_url(CONSOLE)).pack(side="left")
 
         info = self._card(p, pady=(16, 0))
         row = tk.Frame(info, bg=CARD)
-        row.pack(fill="x", padx=16, pady=12)
+        row.pack(fill="x", padx=S(16), pady=S(12))
         self.info_ip = self._info_item(row, "本机地址", "-")
         self.info_run = self._info_item(row, "设备时间", "-")
         self.info_ver = self._info_item(row, "控制台", "-")
 
         self.hint = tk.Label(p, text="", bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
-        self.hint.pack(fill="x", pady=(10, 0))
+        self.hint.pack(fill="x", pady=(S(10), S(0)))
         return page
 
     def _info_item(self, parent, title, value):
         box = tk.Frame(parent, bg=CARD)
-        box.pack(side="left", padx=(0, 40))
+        box.pack(side="left", padx=(S(0), S(40)))
         tk.Label(box, text=title, bg=CARD, fg=MUTED, font=(FONT, 8),
                  anchor="w").pack(anchor="w")
         val = tk.Label(box, text=value, bg=CARD, fg=TEXT, font=(MONO, 9),
                        anchor="w")
-        val.pack(anchor="w", pady=(2, 0))
+        val.pack(anchor="w", pady=(S(2), S(0)))
         return val
 
     # ---------------- 预览 ----------------
@@ -445,18 +495,18 @@ class App:
         self._heading(p, "实时预览", "来自本机 RTSP，切换页面会自动停止拉流。")
 
         frame = tk.Frame(p, bg=BLACK, highlightbackground=LINE, highlightthickness=1)
-        frame.pack(fill="both", expand=True, pady=(14, 0))
+        frame.pack(fill="both", expand=True, pady=(S(14), S(0)))
 
         self.preview_lbl = tk.Label(frame, text="无信号", bg=BLACK, fg="#6f7780",
                                     font=(FONT, 11))
         self.preview_lbl.pack(fill="both", expand=True)
 
         bar = tk.Frame(p, bg=BG)
-        bar.pack(fill="x", pady=(10, 0))
+        bar.pack(fill="x", pady=(S(10), S(0)))
         self.btn_preview = self._button(bar, "停止预览", self.toggle_preview)
         self.btn_preview.pack(side="left")
         self.preview_info = tk.Label(bar, text="", bg=BG, fg=MUTED, font=(MONO, 8))
-        self.preview_info.pack(side="left", padx=12)
+        self.preview_info.pack(side="left", padx=S(12))
         return page
 
     def start_preview(self):
@@ -544,6 +594,13 @@ class App:
     def _preview_tick(self):
         if not self.preview_on:
             return
+        if self.minimized:
+            try:
+                self.preview_q.get_nowait()
+            except queue.Empty:
+                pass
+            self.root.after(200, self._preview_tick)
+            return
         try:
             frame = self.preview_q.get_nowait()
         except queue.Empty:
@@ -577,9 +634,9 @@ class App:
         ]
         for idx, (key, label, tmpl) in enumerate(rows):
             if idx:
-                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=16)
+                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
             row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", padx=16, pady=9)
+            row.pack(fill="x", padx=S(16), pady=S(9))
             tk.Label(row, text=label, bg=CARD, fg=MUTED, width=8, anchor="w",
                      font=(FONT, 9)).pack(side="left")
             var = tk.StringVar()
@@ -589,20 +646,20 @@ class App:
                              readonlybackground="#f7f8fa")
             entry.insert(0, tmpl.format(ip="-"))
             entry.config(state="readonly")
-            entry.pack(side="left", fill="x", expand=True, ipady=4)
-            self._button(row, "复制", lambda v=var: self.copy(v.get())).pack(side="left", padx=(8, 0))
+            entry.pack(side="left", fill="x", expand=True, ipady=S(4))
+            self._button(row, "复制", lambda v=var: self.copy(v.get())).pack(side="left", padx=(S(8), S(0)))
             self.access_vars[key] = (var, entry, tmpl)
 
         gb = self._card(p, pady=(16, 0))
         head = tk.Frame(gb, bg=CARD)
-        head.pack(fill="x", padx=16, pady=(12, 4))
+        head.pack(fill="x", padx=S(16), pady=(S(12), S(4)))
         tk.Label(head, text="GB28181", bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
                  anchor="w").pack(side="left")
         self.gb_summary = tk.Label(head, text="", bg=CARD, fg=MUTED, font=(FONT, 8))
-        self.gb_summary.pack(side="left", padx=10)
+        self.gb_summary.pack(side="left", padx=S(10))
 
         body = tk.Frame(gb, bg=CARD)
-        body.pack(fill="x", padx=16, pady=(4, 12))
+        body.pack(fill="x", padx=S(16), pady=(S(4), S(12)))
         self.gb_items = {}
         for idx, (key, label) in enumerate([
             ("server", "上级平台"),
@@ -611,18 +668,18 @@ class App:
             ("version", "协议版本"),
         ]):
             tk.Label(body, text=label, bg=CARD, fg=MUTED, width=8, anchor="w",
-                     font=(FONT, 9)).grid(row=idx, column=0, sticky="w", pady=3)
+                     font=(FONT, 9)).grid(row=idx, column=0, sticky="w", pady=S(3))
             val = tk.Label(body, text="-", bg=CARD, fg=TEXT, font=(MONO, 9),
                            anchor="w")
-            val.grid(row=idx, column=1, sticky="w", pady=3)
+            val.grid(row=idx, column=1, sticky="w", pady=S(3))
             self.gb_items[key] = val
 
         self._button(p, "复制国标接入参数", self.copy_gb, primary=True).pack(
-            anchor="w", pady=(12, 0))
+            anchor="w", pady=(S(12), S(0)))
 
         tip = tk.Label(p, text="提示：ONVIF 用户名密码可不填；国标密码以配置页为准。",
                        bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
-        tip.pack(fill="x", pady=(10, 0))
+        tip.pack(fill="x", pady=(S(10), S(0)))
         return page
 
     def copy(self, text):
@@ -652,18 +709,18 @@ class App:
         self._heading(p, "配置", "修改后保存，部分参数需要重启对应服务才会生效。")
 
         seg = tk.Frame(p, bg=BG)
-        seg.pack(fill="x", pady=(14, 0))
+        seg.pack(fill="x", pady=(S(14), S(0)))
         self.cfg_tabs = {}
         for key, label in (("gb28181", "GB28181"), ("onvif", "ONVIF")):
             btn = tk.Button(seg, text=label, relief="flat", bd=0, bg="#f1f3f5",
                             fg=TEXT, activebackground="#e6e9ed",
-                            font=(FONT, 9), padx=16, pady=5, cursor="hand2",
+                            font=(FONT, 9), padx=S(16), pady=S(5), cursor="hand2",
                             command=lambda k=key: self._load_config(k))
-            btn.pack(side="left", padx=(0, 6))
+            btn.pack(side="left", padx=(S(0), S(6)))
             self.cfg_tabs[key] = btn
 
         wrap = tk.Frame(p, bg=BG)
-        wrap.pack(fill="both", expand=True, pady=(12, 0))
+        wrap.pack(fill="both", expand=True, pady=(S(12), S(0)))
         canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, bd=0)
         scroll = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
         holder = tk.Frame(canvas, bg=BG)
@@ -681,11 +738,11 @@ class App:
         self.config_holder = holder
 
         bottom = tk.Frame(p, bg=BG)
-        bottom.pack(fill="x", pady=(10, 0))
+        bottom.pack(fill="x", pady=(S(10), S(0)))
         self.btn_save = self._button(bottom, "保存配置", self.save_config, primary=True)
         self.btn_save.pack(side="left")
         self.cfg_hint = tk.Label(bottom, text="", bg=BG, fg=MUTED, font=(FONT, 8))
-        self.cfg_hint.pack(side="left", padx=12)
+        self.cfg_hint.pack(side="left", padx=S(12))
         return page
 
     def _load_config(self, which):
@@ -717,7 +774,7 @@ class App:
         for idx, spec in enumerate(fields):
             label, path, kind = spec[0], spec[1], spec[2]
             row = tk.Frame(self.config_holder, bg=BG)
-            row.pack(fill="x", pady=5)
+            row.pack(fill="x", pady=S(5))
             tk.Label(row, text=label, bg=BG, fg=MUTED, width=12, anchor="w",
                      font=(FONT, 9)).pack(side="left")
             val = get_path(data, path)
@@ -728,15 +785,15 @@ class App:
                 ttk_box.config(relief="flat", bd=0, bg="#ffffff", fg=TEXT,
                                activebackground="#eef1f4", highlightthickness=1,
                                highlightbackground="#d9dde2", highlightcolor=ACCENT,
-                               font=(FONT, 9), anchor="w", padx=8)
-                ttk_box.pack(side="left", fill="x", expand=True, ipady=2)
+                               font=(FONT, 9), anchor="w", padx=S(8))
+                ttk_box.pack(side="left", fill="x", expand=True, ipady=S(2))
             else:
                 var = tk.StringVar(value=str(val))
                 entry = tk.Entry(row, textvariable=var, relief="flat", bd=0,
                                  bg="#ffffff", fg=TEXT, font=(MONO, 9),
                                  highlightthickness=1, highlightbackground="#d9dde2",
                                  highlightcolor=ACCENT, insertbackground=TEXT)
-                entry.pack(side="left", fill="x", expand=True, ipady=4)
+                entry.pack(side="left", fill="x", expand=True, ipady=S(4))
 
             vars_[path] = (var, kind)
         self.forms[which] = vars_
@@ -782,27 +839,27 @@ class App:
         self._heading(p, "日志", "只拉取当前查看的一路，默认自动刷新。")
 
         bar = tk.Frame(p, bg=BG)
-        bar.pack(fill="x", pady=(14, 0))
+        bar.pack(fill="x", pady=(S(14), S(0)))
         self.log_tabs = {}
         for key, label in LOGS:
             btn = tk.Button(bar, text=label, relief="flat", bd=0, bg="#f1f3f5",
                             fg=TEXT, activebackground="#e6e9ed",
-                            font=(FONT, 9), padx=12, pady=5, cursor="hand2",
+                            font=(FONT, 9), padx=S(12), pady=S(5), cursor="hand2",
                             command=lambda k=key: self.set_log(k))
-            btn.pack(side="left", padx=(0, 6))
+            btn.pack(side="left", padx=(S(0), S(6)))
             self.log_tabs[key] = btn
 
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(bar, text="自动刷新", variable=self.auto_var,
                        bg=BG, fg=TEXT, activebackground=BG, selectcolor="#ffffff",
-                       font=(FONT, 9)).pack(side="left", padx=(8, 0))
+                       font=(FONT, 9)).pack(side="left", padx=(S(8), S(0)))
         self._button(bar, "清空显示", self.clear_log).pack(side="right")
 
         box = tk.Frame(p, bg=BLACK)
-        box.pack(fill="both", expand=True, pady=(10, 0))
+        box.pack(fill="both", expand=True, pady=(S(10), S(0)))
         self.log_text = tk.Text(box, bg=BLACK, fg="#d6dae0", insertbackground="#d6dae0",
                                 relief="flat", bd=0, font=(MONO, 8), wrap="none",
-                                padx=10, pady=8)
+                                padx=S(10), pady=S(8))
         scroll = tk.Scrollbar(box, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -872,6 +929,9 @@ class App:
         threading.Thread(target=loop, daemon=True).start()
 
     def _tick(self):
+        if self.minimized:
+            self.root.after(600, self._tick)
+            return
         self._render_status()
         now = time.time()
         if self.page == "logs" and self.auto_var.get() and now - self.log_last_fetch > 1.5:
@@ -1095,11 +1155,8 @@ def main():
         messagebox.showinfo("USB Camera Simulator", "已有一个模拟器窗口在运行。")
         return
 
+    enable_dpi_awareness()
     root = tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.1)
-    except tk.TclError:
-        pass
     app = App(root)
     for arg in sys.argv:
         if arg.startswith("--page="):
