@@ -1,0 +1,19 @@
+# 运行时产物
+logs/
+*.log
+
+# 二进制依赖，体积大，按 README 自行准备
+bin/easygbd/
+bin/mediamtx/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>USB 摄像头模拟器</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #141a22;
+    --panel-2: #11161d;
+    --border: #232b36;
+    --text: #d7dee8;
+    --muted: #8b98a8;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --mono: "Bahnschrift", "DIN Alternate", "Consolas", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.6 system-ui, "Microsoft YaHei", "PingFang SC", sans-serif;
+    overflow: hidden;
+  }
+  .icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+
+  header {
+    height: 56px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .brand { font-size: 17px; font-weight: 600; letter-spacing: .5px; }
+  .brand small { color: var(--muted); font-weight: 400; font-size: 11px; margin-left: 8px; letter-spacing: 0; }
+  .meta { color: var(--muted); font-size: 11px; display: flex; gap: 14px; }
+  .meta span { display: flex; align-items: center; gap: 4px; }
+  .spacer { flex: 1; }
+  .clock { font-family: var(--mono); font-size: 15px; color: var(--text); letter-spacing: 1px; }
+  .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .live-dot.off { background: #4b5563; }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 400px;
+    gap: 14px;
+    padding: 14px;
+    height: calc(100% - 56px);
+  }
+  .col { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .panel-head {
+    height: 38px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    letter-spacing: .5px;
+  }
+  .panel-head .title { color: var(--text); font-size: 13px; font-weight: 500; }
+  .panel-head .spacer { flex: 1; }
+  .tag {
+    font-size: 10px;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    padding: 1px 6px;
+    font-family: var(--mono);
+  }
+
+  .preview { flex: 1; }
+  .preview-body {
+    flex: 1;
+    position: relative;
+    background: #05070a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #preview { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .preview-empty {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; color: var(--muted); font-size: 12px;
+  }
+  .preview-empty .icon { width: 30px; height: 30px; stroke-width: 1.2; opacity: .5; }
+
+  .services { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .svc {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .svc-top { display: flex; align-items: center; gap: 8px; }
+  .svc-name { font-size: 13px; font-weight: 500; }
+  .svc-state { margin-left: auto; font-size: 10px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: #4b5563; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(34,197,94,.12); }
+  .dot.warn { background: var(--warn); }
+  .svc-addr { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; min-height: 18px; }
+  .svc-actions { display: flex; gap: 6px; margin-top: 2px; }
+  .btn {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-size: 11px;
+    padding: 4px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: border-color .15s, background .15s;
+  }
+  .btn:hover { border-color: #3a4656; background: #1a222c; }
+  .btn:active { background: #202a36; }
+  .btn.primary { border-color: #2f5fa8; background: #1d3557; }
+  .btn.primary:hover { background: #24416b; }
+  .btn:disabled { opacity: .4; cursor: not-allowed; }
+  .btn .icon { width: 13px; height: 13px; }
+
+  .right .panel { flex: none; }
+  .right .panel.log { flex: 1; min-height: 160px; }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab {
+    padding: 9px 14px; font-size: 12px; color: var(--muted); cursor: pointer;
+    border-bottom: 2px solid transparent; margin-bottom: -1px;
+  }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .form { padding: 12px; display: none; flex-direction: column; gap: 9px; }
+  .form.active { display: flex; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row label { width: 92px; color: var(--muted); font-size: 11px; flex: none; }
+  .row input {
+    flex: 1; min-width: 0;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font: 12px var(--mono);
+    padding: 6px 8px;
+    outline: none;
+  }
+  .row select {
+    flex: 1; min-width: 0;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font: 12px var(--mono);
+    padding: 6px 8px;
+    outline: none;
+  }
+  .row input:focus, .row select:focus { border-color: #2f5fa8; }
+  .form-foot { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+  .hint { color: var(--muted); font-size: 10px; }
+  .save-msg { color: var(--ok); font-size: 11px; }
+
+  .log-head select {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    font-size: 11px; padding: 2px 6px; outline: none;
+  }
+  .log-body {
+    flex: 1; overflow: auto; padding: 10px 12px;
+    font: 11px/1.55 Consolas, monospace; color: #9fb0c4;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .log-body .err { color: #ef8b8b; }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #2a3543; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; overflow: auto; }
+    .col.right { min-height: 420px; }
+    .services { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<svg style="display:none">
+  <symbol id="i-cam" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="1"/><path d="M16 10l5-3v10l-5-3"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v6h7V4"/><path d="M8 14h8v6H8z"/></symbol>
+  <symbol id="i-net" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></symbol>
+  <symbol id="i-sip" viewBox="0 0 24 24"><path d="M4 15a8 8 0 0 1 16 0"/><path d="M4 15v4M20 15v4"/><path d="M12 13v9"/></symbol>
+</svg>
+
+<header>
+  <div class="brand">USB 摄像头模拟器<small>RTSP / ONVIF / GB28181</small></div>
+  <div class="meta">
+    <span><svg class="icon"><use href="#i-net"/></svg><b id="ip">--</b></span>
+    <span><svg class="icon"><use href="#i-cam"/></svg><b id="camera">--</b></span>
+  </div>
+  <div class="spacer"></div>
+  <div class="clock" id="clock">--:--:--</div>
+</header>
+
+<main>
+  <div class="col left">
+    <section class="panel preview">
+      <div class="panel-head">
+        <span class="title">实时画面</span>
+        <span class="tag">MJPEG</span>
+        <div class="spacer"></div>
+        <span id="preview-state" class="hint">等待视频流</span>
+      </div>
+      <div class="preview-body">
+        <img id="preview" alt="">
+        <div class="preview-empty" id="preview-empty">
+          <svg class="icon"><use href="#i-cam"/></svg>
+          <span id="preview-empty-text">RTSP 未运行</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="services">
+      <article class="svc" id="svc-rtsp">
+        <div class="svc-top">
+          <svg class="icon"><use href="#i-play"/></svg>
+          <span class="svc-name">RTSP</span>
+          <span class="svc-state"><i class="dot"></i><b>停止</b></span>
+        </div>
+        <div class="svc-addr" data-field="url">--</div>
+        <div class="svc-actions">
+          <button class="btn primary" data-act="start"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+          <button class="btn" data-act="stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
+          <button class="btn" data-act="restart"><svg class="icon"><use href="#i-refresh"/></svg></button>
+        </div>
+      </article>
+
+      <article class="svc" id="svc-onvif">
+        <div class="svc-top">
+          <svg class="icon"><use href="#i-cam"/></svg>
+          <span class="svc-name">ONVIF</span>
+          <span class="svc-state"><i class="dot"></i><b>停止</b></span>
+        </div>
+        <div class="svc-addr" data-field="url">--</div>
+        <div class="svc-actions">
+          <button class="btn primary" data-act="start"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+          <button class="btn" data-act="stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
+          <button class="btn" data-act="restart"><svg class="icon"><use href="#i-refresh"/></svg></button>
+        </div>
+      </article>
+
+      <article class="svc" id="svc-gb28181">
+        <div class="svc-top">
+          <svg class="icon"><use href="#i-sip"/></svg>
+          <span class="svc-name">GB28181</span>
+          <span class="svc-state"><i class="dot"></i><b>停止</b></span>
+        </div>
+        <div class="svc-addr" data-field="url">--</div>
+        <div class="svc-actions">
+          <button class="btn primary" data-act="start"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+          <button class="btn" data-act="stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
+          <button class="btn" data-act="restart"><svg class="icon"><use href="#i-refresh"/></svg></button>
+        </div>
+      </article>
+    </div>
+  </div>
+
+  <div class="col right">
+    <section class="panel">
+      <div class="tabs">
+        <div class="tab active" data-tab="gb28181">国标参数</div>
+        <div class="tab" data-tab="onvif">设备参数</div>
+        <div class="spacer"></div>
+      </div>
+
+      <div class="form active" id="form-gb28181">
+        <div class="row"><label>平台地址</label><input data-cfg="gb28181" data-path="server.ip"></div>
+        <div class="row"><label>平台端口</label><input data-cfg="gb28181" data-path="server.port"></div>
+        <div class="row"><label>平台 SIP ID</label><input data-cfg="gb28181" data-path="server.id"></div>
+        <div class="row"><label>平台域</label><input data-cfg="gb28181" data-path="server.domain"></div>
+        <div class="row">
+          <label>协议版本</label>
+          <select data-cfg="gb28181" data-path="media.protocol_version" class="cfg-select">
+            <option value="2016">GB/T 28181-2016</option>
+            <option value="2022">GB/T 28181-2022</option>
+          </select>
+        </div>
+        <div class="row"><label>接入密码</label><input data-cfg="gb28181" data-path="device.password"></div>
+        <div class="row"><label>设备 ID</label><input data-cfg="gb28181" data-path="device.id"></div>
+        <div class="row"><label>通道 ID</label><input data-cfg="gb28181" data-path="channel.id"></div>
+        <div class="row"><label>本地端口</label><input data-cfg="gb28181" data-path="device.local_port"></div>
+        <div class="form-foot">
+          <button class="btn primary" data-save="gb28181"><svg class="icon"><use href="#i-save"/></svg>保存</button>
+          <span class="save-msg" id="msg-gb28181"></span>
+          <span class="hint">保存后需重启 GB28181</span>
+        </div>
+      </div>
+
+      <div class="form" id="form-onvif">
+        <div class="row"><label>HTTP 端口</label><input data-cfg="onvif" data-path="http_port"></div>
+        <div class="row"><label>宽度</label><input data-cfg="onvif" data-path="width"></div>
+        <div class="row"><label>高度</label><input data-cfg="onvif" data-path="height"></div>
+        <div class="row"><label>帧率</label><input data-cfg="onvif" data-path="fps"></div>
+        <div class="row"><label>码率 kbps</label><input data-cfg="onvif" data-path="bitrate"></div>
+        <div class="row"><label>摄像头名</label><input data-cfg="onvif" data-path="camera"></div>
+        <div class="row"><label>麦克风名</label><input data-cfg="onvif" data-path="microphone"></div>
+        <div class="form-foot">
+          <button class="btn primary" data-save="onvif"><svg class="icon"><use href="#i-save"/></svg>保存</button>
+          <span class="save-msg" id="msg-onvif"></span>
+          <span class="hint">摄像头名需与 dshow 枚举一致</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel log">
+      <div class="panel-head log-head">
+        <span class="title">运行日志</span>
+        <div class="spacer"></div>
+        <select id="log-select">
+          <option value="gb28181">GB28181</option>
+          <option value="onvif">ONVIF</option>
+          <option value="rtsp">RTSP</option>
+        </select>
+      </div>
+      <div class="log-body" id="log">--</div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+function clock() {
+  const d = new Date();
+  $('#clock').textContent = d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+setInterval(clock, 1000); clock();
+
+function setPath(obj, path, value) {
+  const keys = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (!cur[keys[i]] || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
+    cur = cur[keys[i]];
+  }
+  cur[keys[keys.length - 1]] = value;
+}
+
+function getPath(obj, path) {
+  return path.split('.').reduce((o, k) => (o && o[k] !== undefined ? o[k] : ''), obj);
+}
+
+const CFG = { gb28181: {}, onvif: {} };
+
+async function loadConfig(name, file) {
+  const r = await fetch(`/api/config?name=${file}`);
+  CFG[name] = await r.json();
+  $$(`[data-cfg="${name}"]`).forEach(inp => {
+    inp.value = getPath(CFG[name], inp.dataset.path) ?? '';
+  });
+}
+
+async function saveConfig(name, file) {
+  $$(`[data-cfg="${name}"]`).forEach(inp => {
+    setPath(CFG[name], inp.dataset.path, inp.value);
+  });
+  const r = await fetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: file, data: CFG[name] })
+  });
+  const j = await r.json();
+  const msg = $(`#msg-${name}`);
+  msg.textContent = j.ok ? '已保存' : ('失败: ' + (j.error || ''));
+  setTimeout(() => msg.textContent = '', 2500);
+}
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    $('#ip').textContent = s.ip;
+    $('#camera').textContent = s.camera;
+
+    for (const [key, svc] of Object.entries(s.services)) {
+      const el = $('#svc-' + key);
+      if (!el) continue;
+      const dot = $('.dot', el);
+      const state = $('.svc-state b', el);
+      const running = key === 'gb28181' ? svc.running : svc.running;
+      dot.className = 'dot ' + (running ? 'on' : '');
+      if (key === 'gb28181') {
+        state.textContent = svc.registered ? '已注册' : (running ? '运行中' : '停止');
+        dot.className = 'dot ' + (svc.registered ? 'on' : (running ? 'warn' : ''));
+        $('[data-field="url"]', el).textContent =
+          svc.device_id + ' → ' + svc.server + '  ·  ' + (svc.version === '2022' ? '2022' : '2016');
+      } else {
+        state.textContent = running ? '运行中' : '停止';
+        $('[data-field="url"]', el).textContent = svc.url;
+      }
+      $$('.btn[data-act]', el).forEach(b => b.disabled = false);
+    }
+
+    const rtspOn = s.services.rtsp.running;
+    const img = $('#preview');
+    const empty = $('#preview-empty');
+    if (rtspOn) {
+      if (!img.dataset.on) {
+        img.dataset.on = '1';
+        img.src = '/api/stream.mjpg?t=' + Date.now();
+        img.style.display = 'block';
+        empty.style.display = 'none';
+      }
+      $('#preview-state').textContent = '实时';
+    } else {
+      img.dataset.on = '';
+      img.removeAttribute('src');
+      img.style.display = 'none';
+      empty.style.display = 'flex';
+      $('#preview-empty-text').textContent = 'RTSP 未运行';
+      $('#preview-state').textContent = '无信号';
+    }
+  } catch (e) {
+    $('#preview-state').textContent = '控制台连接中断';
+  }
+}
+
+async function serviceAction(service, act) {
+  const el = $('#svc-' + service);
+  $$('.btn', el).forEach(b => b.disabled = true);
+  await fetch('/api/' + act, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ service })
+  });
+  setTimeout(refreshStatus, 400);
+  setTimeout(refreshStatus, 1500);
+}
+
+$$('.svc').forEach(el => {
+  const service = el.id.replace('svc-', '');
+  $$('.btn[data-act]', el).forEach(btn => {
+    btn.addEventListener('click', () => serviceAction(service, btn.dataset.act));
+  });
+});
+
+$$('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    $$('.tab').forEach(t => t.classList.toggle('active', t === tab));
+    $$('.form').forEach(f => f.classList.toggle('active', f.id === 'form-' + tab.dataset.tab));
+  });
+});
+
+$$('[data-save]').forEach(btn => {
+  const name = btn.dataset.save;
+  btn.addEventListener('click', () => saveConfig(name, name + '.json'));
+});
+
+let logTimer = null;
+async function refreshLog() {
+  const name = $('#log-select').value;
+  try {
+    const r = await fetch('/api/logs?name=' + name);
+    const j = await r.json();
+    const el = $('#log');
+    el.textContent = j.log || '(无日志)';
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+$('#log-select').addEventListener('change', refreshLog);
+
+loadConfig('gb28181', 'gb28181.json');
+loadConfig('onvif', 'onvif.json');
+refreshStatus();
+refreshLog();
+setInterval(refreshStatus, 2000);
+setInterval(refreshLog, 2000);
+</script>
+</body>
+</html>
