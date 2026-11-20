@@ -44,6 +44,17 @@ usb-camera-sim/
 └─ logs/                   运行日志
 ```
 
+## 依赖
+
+`bin/` 下的两个二进制不入库（合计约 295 MB），克隆后需自行放置：
+
+| 目录 | 内容 | 来源 |
+|---|---|---|
+| `bin/mediamtx/` | MediaMTX v1.21.4 | https://github.com/bluenviron/mediamtx/releases |
+| `bin/easygbd/` | EasyGBD 官方设备端 | 备用方案，未启用 |
+
+另外需要本机安装 `ffmpeg` 并加入 PATH。
+
 ## 快速开始
 
 ```powershell
