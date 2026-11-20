@@ -9,6 +9,7 @@ USB Camera Simulator - ONVIF Profile S 设备端
 
 零第三方依赖，Python 3.9+。
 """
+import inspect
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT, "config", "onvif.json")
 LOG_DIR = os.path.join(ROOT, "logs")
+RUNTIME_DIR = os.path.join(ROOT, "runtime")
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -56,6 +59,7 @@ HTTP_PORT = int(CFG.get("http_port", 8000))
 BASE = f"http://{IP}:{HTTP_PORT}"
 DEVICE_SERVICE = f"{BASE}/onvif/device_service"
 MEDIA_SERVICE = f"{BASE}/onvif/media_service"
+PTZ_SERVICE = f"{BASE}/onvif/ptz_service"
 
 RTSP_CFG = CFG.get("rtsp_url", "auto")
 RTSP_URL = f"rtsp://{IP}:8554/live" if RTSP_CFG in ("auto", "", None) else RTSP_CFG
@@ -74,6 +78,15 @@ PROFILE_TOKEN = "Profile_Main"
 VSC_TOKEN = "VideoSourceConfig_Main"
 VENC_TOKEN = "VideoEncoderConfig_Main"
 VSRC_TOKEN = "VideoSource_Main"
+PTZ_NODE_TOKEN = "PTZNode_Main"
+PTZ_CONFIG_TOKEN = "PTZConfig_Main"
+
+PTZ_PAN_SPACE = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
+PTZ_PAN_VELOCITY = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
+PTZ_PAN_TRANSLATION = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
+PTZ_ZOOM_SPACE = "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace"
+PTZ_ZOOM_VELOCITY = "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace"
+PTZ_ZOOM_TRANSLATION = "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace"
 
 
 def envelope(body: str) -> str:
@@ -83,6 +96,7 @@ def envelope(body: str) -> str:
         'xmlns:tt="http://www.onvif.org/ver10/schema" '
         'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
         'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+        'xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" '
         'xmlns:tdv="http://www.onvif.org/ver10/deviceIO/wsdl">'
         f"<env:Body>{body}</env:Body></env:Envelope>"
     )
@@ -141,6 +155,9 @@ def r_get_capabilities():
         "<tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP>"
         "<tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities>"
         "</tt:Media>"
+        "<tt:PTZ>"
+        f"<tt:XAddr>{PTZ_SERVICE}</tt:XAddr>"
+        "</tt:PTZ>"
         "</tds:Capabilities></tds:GetCapabilitiesResponse>"
     )
 
@@ -153,6 +170,9 @@ def r_get_services():
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace>"
         f"<tds:XAddr>{MEDIA_SERVICE}</tds:XAddr>"
+        "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
+        "<tds:Service><tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace>"
+        f"<tds:XAddr>{PTZ_SERVICE}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "</tds:GetServicesResponse>"
     )
@@ -237,6 +257,21 @@ def r_get_profiles():
         "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
         "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
         "</tt:VideoEncoderConfiguration>"
+        f'<tt:PTZConfiguration token="{PTZ_CONFIG_TOKEN}">'
+        "<tt:Name>PTZConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:NodeToken>{PTZ_NODE_TOKEN}</tt:NodeToken>"
+        f"<tt:DefaultAbsolutePantTiltPositionSpace>{PTZ_PAN_SPACE}</tt:DefaultAbsolutePantTiltPositionSpace>"
+        f"<tt:DefaultAbsoluteZoomPositionSpace>{PTZ_ZOOM_SPACE}</tt:DefaultAbsoluteZoomPositionSpace>"
+        f"<tt:DefaultRelativePanTiltTranslationSpace>{PTZ_PAN_TRANSLATION}</tt:DefaultRelativePanTiltTranslationSpace>"
+        f"<tt:DefaultRelativeZoomTranslationSpace>{PTZ_ZOOM_TRANSLATION}</tt:DefaultRelativeZoomTranslationSpace>"
+        f"<tt:DefaultContinuousPanTiltVelocitySpace>{PTZ_PAN_VELOCITY}</tt:DefaultContinuousPanTiltVelocitySpace>"
+        f"<tt:DefaultContinuousZoomVelocitySpace>{PTZ_ZOOM_VELOCITY}</tt:DefaultContinuousZoomVelocitySpace>"
+        "<tt:DefaultPTZSpeed>"
+        f'<tt:PanTilt x="0.5" y="0.5" space="{PTZ_PAN_VELOCITY}"/>'
+        f'<tt:Zoom x="0.5" space="{PTZ_ZOOM_VELOCITY}"/>'
+        "</tt:DefaultPTZSpeed>"
+        "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
+        "</tt:PTZConfiguration>"
         "</trt:Profiles></trt:GetProfilesResponse>"
     )
 
@@ -260,6 +295,483 @@ def r_get_snapshot_uri():
         "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
         "<tt:Timeout>PT0S</tt:Timeout>"
         "</trt:MediaUri></trt:GetSnapshotUriResponse>"
+    )
+
+
+# --------------------------------------------------------------------------
+# 流量统计
+# --------------------------------------------------------------------------
+
+TRAFFIC_LOCK = threading.Lock()
+TRAFFIC = {"rx_bytes": 0, "tx_bytes": 0, "requests": 0,
+           "snapshots": 0, "last_action": "", "last_at": 0.0}
+
+
+def _traffic_add(rx=0, tx=0, request=False, snapshot=False, action=""):
+    with TRAFFIC_LOCK:
+        TRAFFIC["rx_bytes"] += rx
+        TRAFFIC["tx_bytes"] += tx
+        if request:
+            TRAFFIC["requests"] += 1
+            TRAFFIC["last_at"] = time.time()
+        if snapshot:
+            TRAFFIC["snapshots"] += 1
+        if action:
+            TRAFFIC["last_action"] = action
+
+
+def _traffic_worker():
+    while True:
+        time.sleep(1)
+        with TRAFFIC_LOCK:
+            data = dict(TRAFFIC)
+            data["active"] = 1 if time.time() - TRAFFIC["last_at"] < 3 else 0
+        data["updated"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            os.makedirs(RUNTIME_DIR, exist_ok=True)
+            path = os.path.join(RUNTIME_DIR, "onvif_traffic.json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# PTZ
+# --------------------------------------------------------------------------
+
+PTZ_PATH = os.path.join(RUNTIME_DIR, "onvif_ptz.json")
+PTZ_LOCK = threading.Lock()
+PTZ_MOVE = {"pan": 0.0, "tilt": 0.0, "zoom": 0.0}
+PTZ_TICKER = {"thread": None}
+
+
+def _clamp(value, low=-1.0, high=1.0):
+    return max(low, min(high, value))
+
+
+def _load_ptz():
+    try:
+        with open(PTZ_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    presets = {}
+    for token, item in (data.get("presets") or {}).items():
+        if not isinstance(item, dict):
+            continue
+        presets[str(token)] = {
+            "name": item.get("name") or f"预置位 {token}",
+            "pan": _clamp(float(item.get("pan", 0))),
+            "tilt": _clamp(float(item.get("tilt", 0))),
+            "zoom": _clamp(float(item.get("zoom", 0)), 0.0, 1.0),
+        }
+    return {
+        "pan": _clamp(float(data.get("pan", 0))),
+        "tilt": _clamp(float(data.get("tilt", 0))),
+        "zoom": _clamp(float(data.get("zoom", 0)), 0.0, 1.0),
+        "presets": presets,
+        "action": "idle",
+    }
+
+
+PTZ = _load_ptz()
+
+
+def _save_ptz():
+    try:
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        with PTZ_LOCK:
+            data = {
+                "pan": round(PTZ["pan"], 3),
+                "tilt": round(PTZ["tilt"], 3),
+                "zoom": round(PTZ["zoom"], 3),
+                "presets": PTZ["presets"],
+                "action": PTZ["action"],
+                "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        path = PTZ_PATH + ".tmp"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(path, PTZ_PATH)
+    except OSError:
+        pass
+
+
+def _ptz_ticker():
+    last = time.time()
+    started = last
+    last_save = 0.0
+    while True:
+        time.sleep(0.05)
+        now = time.time()
+        dt = min(0.2, now - last)
+        last = now
+        with PTZ_LOCK:
+            vx = PTZ_MOVE["pan"]
+            vy = PTZ_MOVE["tilt"]
+            vz = PTZ_MOVE["zoom"]
+            if not (vx or vy or vz):
+                PTZ["action"] = "idle"
+                break
+            PTZ["pan"] = _clamp(PTZ["pan"] + vx * dt)
+            PTZ["tilt"] = _clamp(PTZ["tilt"] + vy * dt)
+            PTZ["zoom"] = _clamp(PTZ["zoom"] + vz * dt, 0.0, 1.0)
+            PTZ["action"] = "moving"
+            if now - started > 15:
+                PTZ_MOVE["pan"] = PTZ_MOVE["tilt"] = PTZ_MOVE["zoom"] = 0.0
+                PTZ["action"] = "idle"
+                break
+        if now - last_save > 0.4:
+            last_save = now
+            _save_ptz()
+    with PTZ_LOCK:
+        PTZ_MOVE["pan"] = PTZ_MOVE["tilt"] = PTZ_MOVE["zoom"] = 0.0
+        PTZ["action"] = "idle"
+        PTZ_TICKER["thread"] = None
+    _save_ptz()
+    print("[ptz] 停止，位置已保存")
+
+
+def _set_velocity(vx, vy, vz):
+    with PTZ_LOCK:
+        PTZ_MOVE["pan"] = _clamp(vx)
+        PTZ_MOVE["tilt"] = _clamp(vy)
+        PTZ_MOVE["zoom"] = _clamp(vz)
+        moving = bool(vx or vy or vz)
+        if moving:
+            PTZ["action"] = "moving"
+            thread = PTZ_TICKER["thread"]
+            if thread is None or not thread.is_alive():
+                thread = threading.Thread(target=_ptz_ticker, daemon=True)
+                PTZ_TICKER["thread"] = thread
+                thread.start()
+    _save_ptz()
+
+
+def _stop_move():
+    with PTZ_LOCK:
+        PTZ_MOVE["pan"] = PTZ_MOVE["tilt"] = PTZ_MOVE["zoom"] = 0.0
+        PTZ["action"] = "idle"
+    _save_ptz()
+
+
+def _moving():
+    with PTZ_LOCK:
+        return {
+            "pan_tilt": bool(PTZ_MOVE["pan"] or PTZ_MOVE["tilt"]),
+            "zoom": bool(PTZ_MOVE["zoom"]),
+        }
+
+
+def _element(body, name):
+    m = re.search(rf"<(?:\w+:)?{name}\b([^>]*?)/?>", body)
+    return m.group(1) if m else ""
+
+
+def _inner(body, name):
+    m = re.search(
+        rf"<(?:\w+:)?{name}\b[^>]*>(.*?)</(?:\w+:)?{name}>", body, re.S)
+    return m.group(1) if m else ""
+
+
+def _text(body, name):
+    m = re.search(
+        rf"<(?:\w+:)?{name}\b[^>]*>(.*?)</(?:\w+:)?{name}>", body, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def _attr(attrs, name, default=0.0):
+    m = re.search(rf'{name}\s*=\s*"([^"]+)"', attrs)
+    if not m:
+        return default
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return default
+
+
+def _position_xml(tag="Position"):
+    with PTZ_LOCK:
+        pan, tilt, zoom = PTZ["pan"], PTZ["tilt"], PTZ["zoom"]
+    return (
+        f"<tt:{tag}>"
+        f'<tt:PanTilt x="{pan:.4f}" y="{tilt:.4f}" space="{PTZ_PAN_SPACE}"/>'
+        f'<tt:Zoom x="{zoom:.4f}" space="{PTZ_ZOOM_SPACE}"/>'
+        f"</tt:{tag}>"
+    )
+
+
+def _ptz_spaces_xml(tag="SupportedPTZSpaces"):
+    return (
+        f"<tt:{tag}>"
+        f"<tt:AbsolutePanTiltPositionSpace><tt:URI>{PTZ_PAN_SPACE}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>"
+        "</tt:AbsolutePanTiltPositionSpace>"
+        f"<tt:RelativePanTiltTranslationSpace><tt:URI>{PTZ_PAN_TRANSLATION}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>"
+        "</tt:RelativePanTiltTranslationSpace>"
+        f"<tt:ContinuousPanTiltVelocitySpace><tt:URI>{PTZ_PAN_VELOCITY}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>"
+        "</tt:ContinuousPanTiltVelocitySpace>"
+        f"<tt:AbsoluteZoomPositionSpace><tt:URI>{PTZ_ZOOM_SPACE}</tt:URI>"
+        "<tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "</tt:AbsoluteZoomPositionSpace>"
+        f"<tt:RelativeZoomTranslationSpace><tt:URI>{PTZ_ZOOM_TRANSLATION}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "</tt:RelativeZoomTranslationSpace>"
+        f"<tt:ContinuousZoomVelocitySpace><tt:URI>{PTZ_ZOOM_VELOCITY}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "</tt:ContinuousZoomVelocitySpace>"
+        f"</tt:{tag}>"
+    )
+
+
+def _ptz_config_xml():
+    return (
+        f'<tptz:PTZConfiguration token="{PTZ_CONFIG_TOKEN}">'
+        "<tt:Name>PTZConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:NodeToken>{PTZ_NODE_TOKEN}</tt:NodeToken>"
+        f"<tt:DefaultAbsolutePantTiltPositionSpace>{PTZ_PAN_SPACE}</tt:DefaultAbsolutePantTiltPositionSpace>"
+        f"<tt:DefaultAbsoluteZoomPositionSpace>{PTZ_ZOOM_SPACE}</tt:DefaultAbsoluteZoomPositionSpace>"
+        f"<tt:DefaultRelativePanTiltTranslationSpace>{PTZ_PAN_TRANSLATION}</tt:DefaultRelativePanTiltTranslationSpace>"
+        f"<tt:DefaultRelativeZoomTranslationSpace>{PTZ_ZOOM_TRANSLATION}</tt:DefaultRelativeZoomTranslationSpace>"
+        f"<tt:DefaultContinuousPanTiltVelocitySpace>{PTZ_PAN_VELOCITY}</tt:DefaultContinuousPanTiltVelocitySpace>"
+        f"<tt:DefaultContinuousZoomVelocitySpace>{PTZ_ZOOM_VELOCITY}</tt:DefaultContinuousZoomVelocitySpace>"
+        "<tt:DefaultPTZSpeed>"
+        f'<tt:PanTilt x="0.5" y="0.5" space="{PTZ_PAN_VELOCITY}"/>'
+        f'<tt:Zoom x="0.5" space="{PTZ_ZOOM_VELOCITY}"/>'
+        "</tt:DefaultPTZSpeed>"
+        "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
+        "<tt:PanTiltLimits><tt:Range>"
+        f"<tt:URI>{PTZ_PAN_SPACE}</tt:URI>"
+        "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>"
+        "</tt:Range></tt:PanTiltLimits>"
+        "<tt:ZoomLimits><tt:Range>"
+        f"<tt:URI>{PTZ_ZOOM_SPACE}</tt:URI>"
+        "<tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+        "</tt:Range></tt:ZoomLimits>"
+        "</tptz:PTZConfiguration>"
+    )
+
+
+def r_ptz_get_service_capabilities(body=""):
+    return envelope(
+        "<tptz:GetServiceCapabilitiesResponse>"
+        '<tptz:Capabilities EFlip="false" Reverse="false" '
+        'GetCompatibleConfigurations="true" MoveStatus="true" '
+        'StatusPosition="true"/>'
+        "</tptz:GetServiceCapabilitiesResponse>"
+    )
+
+
+def r_ptz_get_nodes(body=""):
+    return envelope(
+        "<tptz:GetNodesResponse>"
+        f'<tptz:PTZNode token="{PTZ_NODE_TOKEN}" FixedHomePosition="true">'
+        "<tt:Name>PTZNode</tt:Name>"
+        f"{_ptz_spaces_xml()}"
+        "<tt:MaximumNumberOfPresets>16</tt:MaximumNumberOfPresets>"
+        "<tt:HomeSupported>false</tt:HomeSupported>"
+        "</tptz:PTZNode></tptz:GetNodesResponse>"
+    )
+
+
+def r_ptz_get_node(body=""):
+    return envelope(
+        "<tptz:GetNodeResponse>"
+        f'<tptz:PTZNode token="{PTZ_NODE_TOKEN}" FixedHomePosition="true">'
+        "<tt:Name>PTZNode</tt:Name>"
+        f"{_ptz_spaces_xml()}"
+        "<tt:MaximumNumberOfPresets>16</tt:MaximumNumberOfPresets>"
+        "<tt:HomeSupported>false</tt:HomeSupported>"
+        "</tptz:PTZNode></tptz:GetNodeResponse>"
+    )
+
+
+def r_ptz_get_configurations(body=""):
+    return envelope(
+        "<tptz:GetConfigurationsResponse>"
+        f"{_ptz_config_xml()}"
+        "</tptz:GetConfigurationsResponse>"
+    )
+
+
+def r_ptz_get_configuration(body=""):
+    return envelope(
+        "<tptz:GetConfigurationResponse>"
+        f"{_ptz_config_xml()}"
+        "</tptz:GetConfigurationResponse>"
+    )
+
+
+def r_ptz_get_configuration_options(body=""):
+    return envelope(
+        "<tptz:GetConfigurationOptionsResponse>"
+        "<tptz:PTZConfigurationOptions>"
+        f"{_ptz_spaces_xml('Spaces')}"
+        "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
+        "</tptz:PTZConfigurationOptions>"
+        "</tptz:GetConfigurationOptionsResponse>"
+    )
+
+
+def r_ptz_get_compatible_configurations(body=""):
+    return envelope(
+        "<tptz:GetCompatibleConfigurationsResponse>"
+        f"{_ptz_config_xml()}"
+        "</tptz:GetCompatibleConfigurationsResponse>"
+    )
+
+
+def r_ptz_get_status(body=""):
+    moving = _moving()
+    return envelope(
+        "<tptz:GetStatusResponse><tptz:PTZStatus>"
+        f"{_position_xml('Position')}"
+        "<tt:MoveStatus>"
+        f"<tt:PanTilt>{'MOVING' if moving['pan_tilt'] else 'IDLE'}</tt:PanTilt>"
+        f"<tt:Zoom>{'MOVING' if moving['zoom'] else 'IDLE'}</tt:Zoom>"
+        "</tt:MoveStatus>"
+        f"<tt:UtcTime>{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}</tt:UtcTime>"
+        "</tptz:PTZStatus></tptz:GetStatusResponse>"
+    )
+
+
+def r_ptz_continuous_move(body=""):
+    pt = _element(body, "PanTilt")
+    zm = _element(body, "Zoom")
+    vx = _attr(pt, "x", 0.0)
+    vy = _attr(pt, "y", 0.0)
+    vz = _attr(zm, "x", 0.0)
+    print(f"[ptz] ContinuousMove x={vx:.2f} y={vy:.2f} zoom={vz:.2f}")
+    _set_velocity(vx, vy, vz)
+    return envelope("<tptz:ContinuousMoveResponse/>")
+
+
+def r_ptz_stop(body=""):
+    print("[ptz] Stop")
+    _stop_move()
+    return envelope("<tptz:StopResponse/>")
+
+
+def r_ptz_absolute_move(body=""):
+    pos = _inner(body, "Position")
+    pt = _element(pos, "PanTilt")
+    zm = _element(pos, "Zoom")
+    with PTZ_LOCK:
+        if pt:
+            PTZ["pan"] = _clamp(_attr(pt, "x", PTZ["pan"]))
+            PTZ["tilt"] = _clamp(_attr(pt, "y", PTZ["tilt"]))
+        if zm:
+            PTZ["zoom"] = _clamp(_attr(zm, "x", PTZ["zoom"]), 0.0, 1.0)
+        PTZ["action"] = "idle"
+    _save_ptz()
+    print(f"[ptz] AbsoluteMove {pos[:120]}")
+    return envelope("<tptz:AbsoluteMoveResponse/>")
+
+
+def r_ptz_relative_move(body=""):
+    tr = _inner(body, "Translation")
+    pt = _element(tr, "PanTilt")
+    zm = _element(tr, "Zoom")
+    with PTZ_LOCK:
+        if pt:
+            PTZ["pan"] = _clamp(PTZ["pan"] + _attr(pt, "x", 0.0))
+            PTZ["tilt"] = _clamp(PTZ["tilt"] + _attr(pt, "y", 0.0))
+        if zm:
+            PTZ["zoom"] = _clamp(PTZ["zoom"] + _attr(zm, "x", 0.0), 0.0, 1.0)
+        PTZ["action"] = "idle"
+    _save_ptz()
+    print(f"[ptz] RelativeMove {tr[:120]}")
+    return envelope("<tptz:RelativeMoveResponse/>")
+
+
+def r_ptz_get_presets(body=""):
+    with PTZ_LOCK:
+        presets = dict(PTZ["presets"])
+    items = []
+    for token in sorted(presets, key=lambda x: int(x) if x.isdigit() else 0):
+        item = presets[token]
+        items.append(
+            f'<tptz:Preset token="{token}">'
+            f"<tt:Name>{item['name']}</tt:Name>"
+            "<tt:PTZPosition>"
+            f'<tt:PanTilt x="{item["pan"]:.4f}" y="{item["tilt"]:.4f}" '
+            f'space="{PTZ_PAN_SPACE}"/>'
+            f'<tt:Zoom x="{item["zoom"]:.4f}" space="{PTZ_ZOOM_SPACE}"/>'
+            "</tt:PTZPosition>"
+            "</tptz:Preset>"
+        )
+    print(f"[ptz] GetPresets -> {len(items)} 个")
+    return envelope(
+        "<tptz:GetPresetsResponse>" + "".join(items)
+        + "</tptz:GetPresetsResponse>"
+    )
+
+
+def r_ptz_set_preset(body=""):
+    token = _text(body, "PresetToken")
+    name = _text(body, "PresetName")
+    with PTZ_LOCK:
+        if not token:
+            used = [int(k) for k in PTZ["presets"] if k.isdigit()]
+            token = str(max(used + [0]) + 1)
+        if token not in PTZ["presets"] and len(PTZ["presets"]) >= 16:
+            return fault("预设位已满（最多 16 个）")
+        PTZ["presets"][token] = {
+            "name": name or f"预置位 {token}",
+            "pan": round(PTZ["pan"], 4),
+            "tilt": round(PTZ["tilt"], 4),
+            "zoom": round(PTZ["zoom"], 4),
+        }
+    _save_ptz()
+    print(f"[ptz] SetPreset {token} {name or ''}".rstrip())
+    return envelope(
+        "<tptz:SetPresetResponse>"
+        f"<tptz:PresetToken>{token}</tptz:PresetToken>"
+        "</tptz:SetPresetResponse>"
+    )
+
+
+def r_ptz_goto_preset(body=""):
+    token = _text(body, "PresetToken")
+    with PTZ_LOCK:
+        item = PTZ["presets"].get(token)
+        if not item:
+            return fault(f"Preset not found: {token or '-'}")
+        PTZ_MOVE["pan"] = PTZ_MOVE["tilt"] = PTZ_MOVE["zoom"] = 0.0
+        PTZ["pan"] = item["pan"]
+        PTZ["tilt"] = item["tilt"]
+        PTZ["zoom"] = item["zoom"]
+        PTZ["action"] = "idle"
+    _save_ptz()
+    print(f"[ptz] GotoPreset {token}")
+    return envelope("<tptz:GotoPresetResponse/>")
+
+
+def r_ptz_remove_preset(body=""):
+    token = _text(body, "PresetToken")
+    with PTZ_LOCK:
+        PTZ["presets"].pop(token, None)
+    _save_ptz()
+    print(f"[ptz] RemovePreset {token}")
+    return envelope("<tptz:RemovePresetResponse/>")
+
+
+def r_ptz_send_auxiliary_command(body=""):
+    command = _text(body, "AuxiliaryData")
+    print(f"[ptz] AuxiliaryCommand {command}")
+    return envelope(
+        "<tptz:SendAuxiliaryCommandResponse>"
+        f"<tptz:AuxiliaryCommandResponse>{command}</tptz:AuxiliaryCommandResponse>"
+        "</tptz:SendAuxiliaryCommandResponse>"
     )
 
 
@@ -291,7 +803,33 @@ HANDLERS = {
         "<tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>"
         "<tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported></tt:H264>"
         "</trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>"),
+    # PTZ 服务
+    "GetNodes": r_ptz_get_nodes,
+    "GetNode": r_ptz_get_node,
+    "GetConfigurations": r_ptz_get_configurations,
+    "GetConfiguration": r_ptz_get_configuration,
+    "GetConfigurationOptions": r_ptz_get_configuration_options,
+    "GetCompatibleConfigurations": r_ptz_get_compatible_configurations,
+    "GetStatus": r_ptz_get_status,
+    "ContinuousMove": r_ptz_continuous_move,
+    "Stop": r_ptz_stop,
+    "AbsoluteMove": r_ptz_absolute_move,
+    "RelativeMove": r_ptz_relative_move,
+    "GetPresets": r_ptz_get_presets,
+    "SetPreset": r_ptz_set_preset,
+    "GotoPreset": r_ptz_goto_preset,
+    "RemovePreset": r_ptz_remove_preset,
+    "SendAuxiliaryCommand": r_ptz_send_auxiliary_command,
 }
+
+
+def r_device_get_service_capabilities():
+    return envelope(
+        "<tds:GetServiceCapabilitiesResponse>"
+        '<tds:Capabilities Network="true" Security="false" System="true" '
+        'AuxiliaryCommands="false"/>'
+        "</tds:GetServiceCapabilitiesResponse>"
+    )
 
 # 这些查询不需要认证
 PUBLIC_ACTIONS = {
@@ -300,12 +838,18 @@ PUBLIC_ACTIONS = {
 }
 
 
-def dispatch(action: str, body: str) -> str:
+def dispatch(action: str, body: str, path: str = "") -> str:
     name = action.rsplit("/", 1)[-1] if "/" in action else action
+    if name == "GetServiceCapabilities":
+        if "device_service" in path or not path:
+            return r_device_get_service_capabilities()
+        return r_ptz_get_service_capabilities(body)
     fn = HANDLERS.get(name)
     if not fn:
         return fault(f"Action not supported: {name}")
     try:
+        if inspect.signature(fn).parameters:
+            return fn(body)
         return fn()
     except Exception as exc:  # noqa: BLE001
         return fault(f"Internal error: {exc}")
@@ -321,14 +865,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         body = self._read_body()
+        _traffic_add(rx=len(body), request=True)
         action = (self.headers.get("SOAPAction") or "").strip('"')
         if not action:
             m = re.search(r"<(?:\w+:)?Body>\s*<(?:\w+:)?([A-Za-z0-9_]+)", body)
             action = m.group(1) if m else ""
         name = action.rsplit("/", 1)[-1]
         print(f"[onvif] {self.client_address[0]} -> {name}")
-        xml = dispatch(action, body)
+        _traffic_add(action=name)
+        xml = dispatch(action, body, self.path)
         data = xml.encode("utf-8")
+        _traffic_add(tx=len(data))
         self.send_response(200)
         self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -343,6 +890,7 @@ class Handler(BaseHTTPRequestHandler):
             f"ONVIF device: {DEV.get('name', 'USB Camera')}\n"
             f"Device service : {DEVICE_SERVICE}\n"
             f"Media service  : {MEDIA_SERVICE}\n"
+            f"PTZ service    : {PTZ_SERVICE}\n"
             f"RTSP           : {RTSP_URL}\n"
         ).encode("utf-8")
         self.send_response(200)
@@ -362,6 +910,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             with open(path, "rb") as f:
                 data = f.read()
+            _traffic_add(tx=len(data), snapshot=True)
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(data)))
@@ -475,9 +1024,11 @@ def main():
     print(f" 本机 IP   : {IP}")
     print(f" 设备服务  : {DEVICE_SERVICE}")
     print(f" 媒体服务  : {MEDIA_SERVICE}")
+    print(f" 云台服务  : {PTZ_SERVICE}")
     print(f" 视频流    : {RTSP_URL}")
     print("=" * 62)
     threading.Thread(target=discovery_worker, daemon=True).start()
+    threading.Thread(target=_traffic_worker, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
     print(f"[http] 监听 0.0.0.0:{HTTP_PORT}")
     try:

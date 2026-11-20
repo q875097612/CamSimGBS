@@ -36,7 +36,7 @@ TPM_RIGHTBUTTON, TPM_RETURNCMD = 0x0002, 0x0100
 IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
 GWLP_WNDPROC = -4
 
-CMD_SHOW, CMD_START, CMD_STOP, CMD_WEB, CMD_QUIT = 1, 2, 3, 4, 5
+CMD_SHOW, CMD_START, CMD_STOP, CMD_LOGS, CMD_QUIT = 1, 2, 3, 4, 5
 
 
 class GUID(ctypes.Structure):
@@ -290,7 +290,7 @@ class Tray:
             self.user32.AppendMenuW(menu, MF_STRING, CMD_START, "启动全部")
             self.user32.AppendMenuW(menu, MF_STRING, CMD_STOP, "停止全部")
             self.user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            self.user32.AppendMenuW(menu, MF_STRING, CMD_WEB, "打开网页控制台")
+            self.user32.AppendMenuW(menu, MF_STRING, CMD_LOGS, "打开日志目录")
             self.user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             self.user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, f"退出（{running}/3 运行中）")
 
@@ -311,7 +311,7 @@ class Tray:
             self.app.on_start_all()
         elif cmd == CMD_STOP:
             self.app.on_stop_all()
-        elif cmd == CMD_WEB:
-            self.app.open_url(self.app.CONSOLE_URL)
+        elif cmd == CMD_LOGS:
+            self.app.open_logs()
         elif cmd == CMD_QUIT:
             self.app.quit_app()

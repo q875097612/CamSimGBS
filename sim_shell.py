@@ -2,13 +2,15 @@
 # -*- coding: utf-8 -*-
 """USB Camera Simulator 桌面客户端。
 
-单一入口，承接 Web 控制台的全部日常操作：
+唯一入口，所有日常操作都在这里完成：
   - 概览：三协议状态、单行启停、全部启停
   - 预览：RTSP 实时画面（纯 Tk 显示，不依赖浏览器）
+  - 云台：ONVIF / GB28181 方向控制与预置位
   - 接入：RTSP / ONVIF / 快照 / GB28181 地址一键复制
   - 配置：ONVIF 与 GB28181 参数在线编辑
   - 日志：四路日志查看与自动刷新
 
+服务管理直接调用 core.py，不启动本地 Web 服务。
 只用标准库 tkinter，不引入第三方依赖。
 """
 
@@ -16,17 +18,16 @@ import ctypes
 import json
 import os
 import queue
-import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-import urllib.error
-import urllib.parse
 import urllib.request
 from tkinter import messagebox
+
+import core
 
 try:
     from ui_tray import HAS_TRAY, Tray, make_icon
@@ -37,9 +38,10 @@ except Exception:  # noqa: BLE001
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(ROOT, "logs")
-CONSOLE = "http://127.0.0.1:8090"
 LOCK_PORT = 8091
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+ONVIF_PTZ_URL = "http://127.0.0.1:8000/onvif/ptz_service"
+GB_CONTROL = ("127.0.0.1", 15091)
 
 DPI_SCALE = 1.0
 
@@ -93,7 +95,7 @@ LOGS = [
     ("rtsp", "RTSP"),
     ("onvif", "ONVIF"),
     ("gb28181", "GB28181"),
-    ("console", "控制台"),
+    ("shell", "客户端"),
 ]
 
 GB_FIELDS = [
@@ -140,56 +142,6 @@ def log(msg):
         pass
 
 
-def http_json(path, payload=None, timeout=20):
-    url = CONSOLE + path
-    data = None
-    headers = {}
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(
-        url, data=data, headers=headers, method="POST" if data is not None else "GET"
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def port_open(port, timeout=0.4):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def console_alive():
-    if not port_open(8090):
-        return False
-    try:
-        http_json("/api/status", timeout=4)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def pids_on_port(port):
-    try:
-        out = subprocess.run(
-            ["netstat", "-ano", "-p", "tcp"],
-            capture_output=True, text=True, errors="ignore", timeout=8,
-            creationflags=CREATE_NO_WINDOW,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    pids = set()
-    for line in out.splitlines():
-        if re.search(rf":{port}\s", line):
-            parts = line.split()
-            if parts and parts[-1].isdigit() and int(parts[-1]) > 0:
-                pids.add(int(parts[-1]))
-    return list(pids)
-
-
 def get_path(data, path):
     cur = data
     for key in path.split("."):
@@ -211,6 +163,25 @@ def set_path(data, path, value):
     cur[keys[-1]] = value
 
 
+def fmt_bps(value):
+    if value >= 1024 * 1024:
+        return f"{value / 1024 / 1024:.2f} MB/s"
+    if value >= 1024:
+        return f"{value / 1024:.1f} KB/s"
+    return f"{value:.0f} B/s"
+
+
+def fmt_bytes(value):
+    value = float(value or 0)
+    if value >= 1024 ** 3:
+        return f"{value / 1024 ** 3:.2f} GB"
+    if value >= 1024 ** 2:
+        return f"{value / 1024 ** 2:.1f} MB"
+    if value >= 1024:
+        return f"{value / 1024:.1f} KB"
+    return f"{value:.0f} B"
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -218,7 +189,6 @@ class App:
         self.busy = False
         self.row_busy = set()
         self.stopping = False
-        self.console_proc = None
         self.page = "overview"
 
         self.forms = {}
@@ -237,6 +207,12 @@ class App:
         self.preview_on = False
         self.minimized = False
 
+        self.ptz_speed = 0.6
+        self.ptz_preset = tk.StringVar(value="1")
+
+        self.traffic = None
+        self.traffic_hist = []
+
         root.title("USB Camera Simulator")
         root.configure(bg=BG)
         root.geometry(f"{S(920)}x{S(640)}")
@@ -247,7 +223,6 @@ class App:
 
         self._build()
         self._center()
-        self._ensure_console()
         self._start_poll()
         self.root.after(200, self._tick)
 
@@ -325,6 +300,8 @@ class App:
         nav_items = [
             ("overview", "概览"),
             ("preview", "预览"),
+            ("ptz", "云台"),
+            ("traffic", "链路"),
             ("access", "接入"),
             ("config", "配置"),
             ("logs", "日志"),
@@ -372,6 +349,8 @@ class App:
         self.pages = {
             "overview": self._page_overview(),
             "preview": self._page_preview(),
+            "ptz": self._page_ptz(),
+            "traffic": self._page_traffic(),
             "access": self._page_access(),
             "config": self._page_config(),
             "logs": self._page_logs(),
@@ -382,6 +361,8 @@ class App:
             return
         if self.page == "preview" and name != "preview":
             self.stop_preview()
+        if self.page == "ptz" and name != "ptz":
+            self.stop_ptz_move()
         for page in self.pages.values():
             page.pack_forget()
         self.pages[name].pack(fill="both", expand=True)
@@ -389,6 +370,8 @@ class App:
         self._nav_active(name)
         if name == "preview":
             self.start_preview()
+        if name == "traffic":
+            self._render_traffic()
         if name == "config":
             self._load_config("gb28181")
 
@@ -477,14 +460,13 @@ class App:
         self.btn_start_all.pack(side="left")
         self.btn_stop_all = self._button(actions, "停止全部", self.on_stop_all)
         self.btn_stop_all.pack(side="left", padx=S(8))
-        self._button(actions, "打开网页控制台", lambda: self.open_url(CONSOLE)).pack(side="left")
 
         info = self._card(p, pady=(16, 0))
         row = tk.Frame(info, bg=CARD)
         row.pack(fill="x", padx=S(16), pady=S(12))
         self.info_ip = self._info_item(row, "本机地址", "-")
         self.info_run = self._info_item(row, "设备时间", "-")
-        self.info_ver = self._info_item(row, "控制台", "-")
+        self.info_ver = self._info_item(row, "运行模式", "本地直连")
 
         self.hint = tk.Label(p, text="", bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
         self.hint.pack(fill="x", pady=(S(10), S(0)))
@@ -502,6 +484,334 @@ class App:
                        anchor="w")
         val.pack(anchor="w", pady=(S(2), S(0)))
         return val
+
+    # ---------------- 云台 ----------------
+
+    def _page_ptz(self):
+        page = self._page()
+        p = page.inner
+        self._heading(p, "云台控制", "先选协议，按住方向键连续转动，松开即停。")
+
+        seg = tk.Frame(p, bg=BG)
+        seg.pack(fill="x", pady=(S(12), S(0)))
+        self.ptz_proto = "onvif"
+        self.ptz_tabs = {}
+        for key, label in (("onvif", "ONVIF"), ("gb28181", "GB28181")):
+            btn = tk.Button(
+                seg, text=label, relief="flat", bd=0, bg="#f1f3f5", fg=TEXT,
+                activebackground="#e6e9ed", font=(FONT, 9), padx=S(18),
+                pady=S(5), cursor="hand2",
+                command=lambda k=key: self.set_ptz_proto(k))
+            btn.pack(side="left", padx=(S(0), S(6)))
+            self.ptz_tabs[key] = btn
+        self.ptz_state = tk.Label(seg, text="", bg=BG, fg=MUTED, font=(MONO, 8))
+        self.ptz_state.pack(side="right")
+
+        body = tk.Frame(p, bg=BG)
+        body.pack(fill="both", expand=True, pady=(S(12), S(0)))
+        body.columnconfigure(0, weight=3)
+        body.columnconfigure(1, weight=2)
+        body.rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        left.grid(row=0, column=0, sticky="nsew", padx=(S(0), S(10)))
+        pad = tk.Frame(left, bg=CARD)
+        pad.pack(pady=(S(14), S(6)), expand=True)
+        cells = [
+            ("左上", -0.7, 0.7), ("上", 0.0, 1.0), ("右上", 0.7, 0.7),
+            ("左", -1.0, 0.0), ("停止", 0.0, 0.0), ("右", 1.0, 0.0),
+            ("左下", -0.7, -0.7), ("下", 0.0, -1.0), ("右下", 0.7, -0.7),
+        ]
+        for idx, (label, dx, dy) in enumerate(cells):
+            row, col = divmod(idx, 3)
+            btn = tk.Button(
+                pad, text=label, width=7, relief="flat", bd=0,
+                bg="#eef1f4" if label != "停止" else "#f3e9e9",
+                fg=TEXT if label != "停止" else "#a33a3a",
+                activebackground="#dfe4e9", cursor="hand2", font=(FONT, 9),
+                highlightthickness=1, highlightbackground=LINE, pady=S(6),
+            )
+            btn.grid(row=row, column=col, padx=S(3), pady=S(3))
+            if label == "停止":
+                btn.config(command=self.stop_ptz_move)
+            else:
+                btn.bind("<ButtonPress-1>", lambda e, x=dx, y=dy: self.ptz_move(x, y))
+                btn.bind("<ButtonRelease-1>", lambda e: self.stop_ptz_move())
+
+        speed = tk.Frame(left, bg=CARD)
+        speed.pack(side="bottom", fill="x", padx=S(16), pady=(S(4), S(14)))
+        tk.Label(speed, text="速度", bg=CARD, fg=MUTED, font=(FONT, 8)).pack(side="left")
+        self.ptz_speed_var = tk.DoubleVar(value=self.ptz_speed)
+        tk.Scale(
+            speed, from_=0.1, to=1.0, resolution=0.1, orient="horizontal",
+            variable=self.ptz_speed_var, showvalue=True, bg=CARD, fg=TEXT,
+            troughcolor="#e6e9ed", highlightthickness=0, bd=0,
+            font=(FONT, 8), length=S(210), command=self._set_ptz_speed,
+        ).pack(side="left", padx=(S(8), S(0)))
+
+        right = tk.Frame(body, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        right.grid(row=0, column=1, sticky="nsew")
+        tk.Label(right, text="变倍", bg=CARD, fg=MUTED, font=(FONT, 8),
+                 anchor="w").pack(fill="x", padx=S(16), pady=(S(14), S(4)))
+        zoom = tk.Frame(right, bg=CARD)
+        zoom.pack(fill="x", padx=S(16))
+        for label, dz in (("放大", 1.0), ("缩小", -1.0)):
+            btn = tk.Button(
+                zoom, text=label, relief="flat", bd=0, bg="#eef1f4", fg=TEXT,
+                activebackground="#dfe4e9", cursor="hand2", font=(FONT, 9),
+                highlightthickness=1, highlightbackground=LINE, pady=S(5),
+            )
+            btn.pack(side="left", fill="x", expand=True, padx=(0, S(6)))
+            btn.bind("<ButtonPress-1>", lambda e, z=dz: self.ptz_zoom(z))
+            btn.bind("<ButtonRelease-1>", lambda e: self.stop_ptz_move())
+
+        tk.Frame(right, bg=LINE, height=1).pack(fill="x", padx=S(16), pady=S(12))
+        tk.Label(right, text="预置位", bg=CARD, fg=MUTED, font=(FONT, 8),
+                 anchor="w").pack(fill="x", padx=S(16))
+        prow = tk.Frame(right, bg=CARD)
+        prow.pack(fill="x", padx=S(16), pady=(S(6), S(0)))
+        tk.Label(prow, text="编号", bg=CARD, fg=MUTED, font=(FONT, 8)).pack(side="left")
+        tk.Spinbox(
+            prow, from_=1, to=255, width=5, textvariable=self.ptz_preset,
+            relief="flat", bg="#f7f8fa", fg=TEXT, font=(MONO, 9),
+            highlightthickness=1, highlightbackground=LINE, buttonbackground="#eef1f4",
+        ).pack(side="left", padx=(S(8), S(0)), ipady=S(3))
+
+        acts = tk.Frame(right, bg=CARD)
+        acts.pack(fill="x", padx=S(16), pady=(S(8), S(4)))
+        for label, action in (("设置", "set"), ("调用", "goto"), ("删除", "remove")):
+            self._button(
+                acts, label, lambda a=action: self.ptz_preset_action(a)
+            ).pack(side="left", padx=(S(0), S(6)))
+
+        self.ptz_presets_lbl = tk.Label(
+            right, text="已保存：-", bg=CARD, fg=MUTED, font=(FONT, 8),
+            anchor="w", wraplength=S(240), justify="left")
+        self.ptz_presets_lbl.pack(fill="x", padx=S(16), pady=(S(6), S(0)))
+
+        tk.Frame(right, bg=LINE, height=1).pack(fill="x", padx=S(16), pady=S(12))
+        self.ptz_detail = tk.Label(
+            right, text="", bg=CARD, fg=MUTED,
+            font=(MONO, 8), anchor="w", justify="left")
+        self.ptz_detail.pack(fill="x", padx=S(16), pady=(S(0), S(10)))
+
+        self.ptz_hint = tk.Label(p, text="ONVIF 直接调用 8000 端口的 PTZ 服务；"
+                                        "GB28181 通过设备端本地控制口转发。",
+                                 bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.ptz_hint.pack(fill="x", pady=(S(8), S(0)))
+        self.set_ptz_proto("onvif", stop=False)
+        return page
+
+    def set_ptz_proto(self, key, stop=True):
+        self.ptz_proto = key
+        for name, btn in self.ptz_tabs.items():
+            active = name == key
+            btn.config(bg="#e8edf5" if active else "#f1f3f5",
+                       fg=ACCENT if active else TEXT,
+                       font=(FONT, 9, "bold" if active else "normal"))
+        if stop:
+            self.stop_ptz_move()
+        self._render_ptz_state()
+
+    def _set_ptz_speed(self, _value):
+        try:
+            self.ptz_speed = float(self.ptz_speed_var.get())
+        except (tk.TclError, ValueError):
+            self.ptz_speed = 0.6
+
+    def _ptz_soap(self, action, inner):
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" '
+            'xmlns:tt="http://www.onvif.org/ver10/schema" '
+            'xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">'
+            f"<env:Body><tptz:{action}>{inner}</tptz:{action}></env:Body>"
+            "</env:Envelope>"
+        )
+        req = urllib.request.Request(
+            ONVIF_PTZ_URL, data=body.encode("utf-8"),
+            headers={
+                "Content-Type": "application/soap+xml; charset=utf-8",
+                "SOAPAction": f"http://www.onvif.org/ver20/ptz/wsdl/{action}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return resp.read().decode("utf-8", "ignore")
+
+    def _gb_control(self, payload):
+        with socket.create_connection(GB_CONTROL, timeout=4) as s:
+            s.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            s.settimeout(4)
+            return s.recv(8192).decode("utf-8", "ignore")
+
+    def _ptz_async(self, fn, ok_text):
+        self.ptz_hint.config(text="发送中…")
+
+        def work():
+            try:
+                result = fn()
+                self.root.after(0, lambda: self.ptz_hint.config(
+                    text=f"{ok_text}  {result}".strip()))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda e=exc: self.ptz_hint.config(
+                    text=f"云台指令失败：{e}"))
+            self.root.after(0, self._render_ptz_state)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def ptz_move(self, dx, dy):
+        speed = self.ptz_speed
+        if self.ptz_proto == "onvif":
+            x = dx * speed
+            y = dy * speed
+            inner = (
+                "<tptz:ProfileToken>Profile_Main</tptz:ProfileToken>"
+                "<tptz:Velocity>"
+                f'<tt:PanTilt x="{x:.3f}" y="{y:.3f}" '
+                'space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"/>'
+                f'<tt:Zoom x="0" '
+                'space="http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace"/>'
+                "</tptz:Velocity>"
+            )
+            self._ptz_async(lambda: "ONVIF 已接受"
+                            if "Fault" not in self._ptz_soap("ContinuousMove", inner)
+                            else "ONVIF 返回错误",
+                            f"ONVIF 移动 x={x:.2f} y={y:.2f}")
+        else:
+            name = self._dir_name(dx, dy)
+            self._ptz_async(
+                lambda: self._gb_control({"cmd": "ptz", "direction": name,
+                                          "speed": int(round(speed * 255))}),
+                f"GB28181 {name}")
+
+    def _dir_name(self, dx, dy):
+        if dx == 0 and dy == 0:
+            return "stop"
+        if dx < 0 and dy > 0:
+            return "up-left"
+        if dx > 0 and dy > 0:
+            return "up-right"
+        if dx < 0 and dy < 0:
+            return "down-left"
+        if dx > 0 and dy < 0:
+            return "down-right"
+        if dy > 0:
+            return "up"
+        if dy < 0:
+            return "down"
+        return "left" if dx < 0 else "right"
+
+    def ptz_zoom(self, dz):
+        speed = self.ptz_speed
+        if self.ptz_proto == "onvif":
+            z = dz * speed
+            inner = (
+                "<tptz:ProfileToken>Profile_Main</tptz:ProfileToken>"
+                "<tptz:Velocity>"
+                '<tt:PanTilt x="0" y="0" '
+                'space="http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"/>'
+                f'<tt:Zoom x="{z:.3f}" '
+                'space="http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace"/>'
+                "</tptz:Velocity>"
+            )
+            self._ptz_async(lambda: self._ptz_soap("ContinuousMove", inner),
+                            "ONVIF 变倍")
+        else:
+            name = "zoom-in" if dz > 0 else "zoom-out"
+            self._ptz_async(
+                lambda: self._gb_control({"cmd": "ptz", "direction": name,
+                                          "speed": int(round(speed * 255))}),
+                f"GB28181 {name}")
+
+    def stop_ptz_move(self):
+        if not hasattr(self, "ptz_hint"):
+            return
+        proto = getattr(self, "ptz_proto", "onvif")
+        if proto == "onvif":
+            inner = ("<tptz:ProfileToken>Profile_Main</tptz:ProfileToken>"
+                     "<tptz:PanTilt>true</tptz:PanTilt>"
+                     "<tptz:Zoom>true</tptz:Zoom>")
+            self._ptz_async(lambda: self._ptz_soap("Stop", inner), "ONVIF 停止")
+        else:
+            self._ptz_async(
+                lambda: self._gb_control({"cmd": "ptz", "direction": "stop"}),
+                "GB28181 停止")
+
+    def ptz_preset_action(self, action):
+        try:
+            index = int(self.ptz_preset.get())
+        except (tk.TclError, ValueError):
+            self.ptz_hint.config(text="预置位编号需要整数")
+            return
+        if not 1 <= index <= 255:
+            self.ptz_hint.config(text="预置位编号范围 1–255")
+            return
+        perspective = {
+            "set": ("SetPreset", "设置"),
+            "goto": ("GotoPreset", "调用"),
+            "remove": ("RemovePreset", "删除"),
+        }[action]
+
+        if self.ptz_proto == "onvif":
+            action_name, label = perspective
+            inner = "<tptz:ProfileToken>Profile_Main</tptz:ProfileToken>"
+            if action == "set":
+                inner += (f"<tptz:PresetName>预置位 {index}</tptz:PresetName>"
+                          f"<tptz:PresetToken>{index}</tptz:PresetToken>")
+            else:
+                inner += f"<tptz:PresetToken>{index}</tptz:PresetToken>"
+            self._ptz_async(lambda: self._ptz_soap(action_name, inner),
+                            f"ONVIF {label}预置位 {index}")
+        else:
+            self._ptz_async(
+                lambda: self._gb_control({"cmd": "preset", "action": action,
+                                          "index": index}),
+                f"GB28181 {perspective[1]}预置位 {index}")
+
+    def _render_ptz_state(self):
+        if not hasattr(self, "ptz_detail"):
+            return
+        s = self.status or {}
+        ptz = s.get("ptz") or {}
+        onvif = ptz.get("onvif") or {}
+        gb = ptz.get("gb28181") or {}
+        services = s.get("services") or {}
+
+        if onvif:
+            line1 = (
+                f"ONVIF  pan {onvif.get('pan', 0):+.2f}  "
+                f"tilt {onvif.get('tilt', 0):+.2f}  "
+                f"zoom {onvif.get('zoom', 0):.2f}"
+            )
+        else:
+            line1 = "ONVIF  未运行或还没有云台指令"
+
+        if gb:
+            line3 = (f"国标   {gb.get('action', '-')}  "
+                     f"水平 {gb.get('pan', 0):+.2f}  "
+                     f"垂直 {gb.get('tilt', 0):+.2f}  "
+                     f"变倍 {gb.get('zoom', 0):.2f}")
+        else:
+            line3 = "国标   未运行或还没有云台指令"
+
+        self.ptz_detail.config(text="\n".join((line1, "", line3)))
+
+        if self.ptz_proto == "onvif":
+            presets = onvif.get("presets") or {}
+            names = sorted(presets, key=lambda x: int(x)) if presets else []
+            label = "ONVIF"
+        else:
+            presets = gb.get("presets") or {}
+            names = sorted(presets, key=int) if presets else []
+            label = "国标"
+        self.ptz_presets_lbl.config(
+            text=f"{label} 已保存：" + (", ".join(names) if names else "无"))
+
+        on = (services.get(self.ptz_proto) or {}).get("running")
+        self.ptz_state.config(
+            text=f"{self.ptz_proto.upper()} {'在线' if on else '未运行'}",
+            fg=OK if on else BAD)
 
     # ---------------- 预览 ----------------
 
@@ -528,7 +838,7 @@ class App:
     def start_preview(self):
         if self.preview_on:
             return
-        if not port_open(8554):
+        if not core.tcp_open(8554):
             self.preview_lbl.config(text="RTSP 未运行，先启动再预览")
             return
         self.preview_on = True
@@ -634,6 +944,182 @@ class App:
         if self.preview_on:
             self.root.after(60, self._preview_tick)
 
+    # ---------------- 链路流量 ----------------
+
+    def _metric(self, parent, title, value, color):
+        box = tk.Frame(parent, bg=CARD)
+        box.pack(side="left", padx=(S(0), S(48)))
+        tk.Label(box, text=title, bg=CARD, fg=MUTED, font=(FONT, 8),
+                 anchor="w").pack(anchor="w")
+        lbl = tk.Label(box, text=value, bg=CARD, fg=color,
+                       font=(MONO, 14, "bold"), anchor="w")
+        lbl.pack(anchor="w", pady=(S(2), S(0)))
+        return lbl
+
+    def _page_traffic(self):
+        page = self._page()
+        p = page.inner
+        self._heading(p, "链路流量",
+                      "按设备视角统计：上行是设备发出，下行是设备接收，每秒采样。")
+
+        summary = self._card(p, pady=(14, 0))
+        row = tk.Frame(summary, bg=CARD)
+        row.pack(fill="x", padx=S(16), pady=S(12))
+        self.t_up = self._metric(row, "总上行", "0 B/s", ACCENT)
+        self.t_down = self._metric(row, "总下行", "0 B/s", "#c77c1f")
+        self.t_active = self._metric(row, "活跃通路", "0 / 4", TEXT)
+
+        chart_card = self._card(p, pady=(12, 0))
+        head = tk.Frame(chart_card, bg=CARD)
+        head.pack(fill="x", padx=S(16), pady=(S(10), S(2)))
+        tk.Label(head, text="最近 60 秒", bg=CARD, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(side="left")
+        legend = tk.Frame(head, bg=CARD)
+        legend.pack(side="right")
+        for text, color in (("上行", ACCENT), ("下行", "#c77c1f")):
+            tk.Label(legend, text="■", bg=CARD, fg=color,
+                     font=("Segoe UI", 8)).pack(side="left", padx=(S(8), S(2)))
+            tk.Label(legend, text=text, bg=CARD, fg=MUTED,
+                     font=(FONT, 8)).pack(side="left")
+        self.traffic_canvas = tk.Canvas(
+            chart_card, bg=CARD, height=S(112), highlightthickness=0, bd=0)
+        self.traffic_canvas.pack(fill="x", padx=S(14), pady=(S(2), S(10)))
+        self.traffic_canvas.bind("<Configure>",
+                                 lambda e: self._draw_traffic_chart())
+
+        table = self._card(p, pady=(12, 0))
+        grid = tk.Frame(table, bg=CARD)
+        grid.pack(fill="x", padx=S(16), pady=(S(8), S(10)))
+        widths = [150, 52, 40, 72, 72, 118]
+        for idx, width in enumerate(widths):
+            grid.columnconfigure(idx, minsize=S(width),
+                                 weight=1 if idx in (0, 5) else 0)
+
+        heads = ("通路", "状态", "连接", "上行", "下行", "累计")
+        for col, text in enumerate(heads):
+            tk.Label(grid, text=text, bg=CARD, fg=MUTED, font=(FONT, 8),
+                     anchor="w" if col == 0 else "e").grid(
+                row=0, column=col, sticky="we", pady=(S(0), S(4)))
+
+        self.traffic_rows = {}
+        for idx, key in enumerate(("capture", "rtsp", "onvif", "gb28181"), start=1):
+            name = tk.Frame(grid, bg=CARD)
+            name.grid(row=idx, column=0, sticky="w", pady=S(5))
+            title = tk.Label(name, text="", bg=CARD, fg=TEXT,
+                             font=(FONT, 9, "bold"), anchor="w")
+            title.pack(anchor="w")
+            detail = tk.Label(name, text="", bg=CARD, fg=MUTED,
+                              font=(FONT, 7), anchor="w")
+            detail.pack(anchor="w")
+
+            dot = tk.Label(grid, text="●", bg=CARD, fg=IDLE,
+                           font=("Segoe UI", 9))
+            dot.grid(row=idx, column=1, sticky="w")
+            state = tk.Label(grid, text="未运行", bg=CARD, fg=MUTED,
+                             font=(FONT, 8), anchor="w")
+            state.grid(row=idx, column=1, sticky="w", padx=(S(14), S(0)))
+            conns = tk.Label(grid, text="0", bg=CARD, fg=TEXT,
+                             font=(MONO, 8), anchor="e")
+            conns.grid(row=idx, column=2, sticky="e")
+            up = tk.Label(grid, text="0 B/s", bg=CARD, fg=ACCENT,
+                          font=(MONO, 8), anchor="e")
+            up.grid(row=idx, column=3, sticky="e", padx=(S(0), S(6)))
+            down = tk.Label(grid, text="0 B/s", bg=CARD, fg="#c77c1f",
+                            font=(MONO, 8), anchor="e")
+            down.grid(row=idx, column=4, sticky="e", padx=(S(0), S(6)))
+            total = tk.Label(grid, text="↑ 0 B  ↓ 0 B", bg=CARD, fg=MUTED,
+                             font=(MONO, 7), anchor="e")
+            total.grid(row=idx, column=5, sticky="e")
+
+            self.traffic_rows[key] = {
+                "title": title, "detail": detail, "dot": dot,
+                "state": state, "conns": conns, "up": up, "down": down,
+                "total": total,
+            }
+
+        tk.Label(p, text="RTSP 数据来自 MediaMTX 管理口；ONVIF / GB28181 "
+                         "由各自服务写入 runtime 目录。",
+                 bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(
+            fill="x", pady=(S(8), S(0)))
+        return page
+
+    def _render_traffic(self):
+        t = self.traffic
+        if not t or not hasattr(self, "traffic_rows"):
+            return
+        self.t_up.config(text=fmt_bps(sum(l["up_bps"] for l in t["links"])))
+        self.t_down.config(text=fmt_bps(sum(l["down_bps"] for l in t["links"])))
+        self.t_active.config(text=f'{t["active"]} / {len(t["links"])}')
+
+        for key, row in self.traffic_rows.items():
+            link = next((l for l in t["links"] if l["key"] == key), None)
+            if not link:
+                continue
+            if not link["running"]:
+                state, color = "未运行", MUTED
+            elif link["active"]:
+                state, color = "传输中", OK
+            else:
+                state, color = "空闲", MUTED
+
+            row["title"].config(text=link["name"])
+            row["detail"].config(text=link.get("detail", ""))
+            row["dot"].config(fg=color)
+            row["state"].config(text=state, fg=color)
+            row["conns"].config(text=str(link["conns"]))
+            row["up"].config(text=fmt_bps(link["up_bps"]))
+            row["down"].config(text=fmt_bps(link["down_bps"]))
+            row["total"].config(
+                text=f'{fmt_bytes(link["up_total"])} ↑  '
+                     f'{fmt_bytes(link["down_total"])} ↓')
+
+        if t.get("at") != getattr(self, "traffic_at", ""):
+            self.traffic_at = t.get("at", "")
+            self.traffic_hist.append((t["up_bps"], t["down_bps"]))
+            if len(self.traffic_hist) > 60:
+                del self.traffic_hist[:-60]
+        self._draw_traffic_chart()
+
+    def _draw_traffic_chart(self):
+        canvas = getattr(self, "traffic_canvas", None)
+        if not canvas:
+            return
+        canvas.delete("all")
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 40 or height < 30:
+            return
+
+        left, right, top, bottom = 6, 6, 6, 8
+        plot_w = width - left - right
+        plot_h = height - top - bottom
+        for i in range(5):
+            y = top + plot_h * i / 4
+            canvas.create_line(left, y, width - right, y,
+                               fill=LINE if i in (0, 4) else "#eef0f3")
+
+        hist = self.traffic_hist
+        if len(hist) < 2:
+            canvas.create_text(width / 2, height / 2, text="等待采样…",
+                               fill=MUTED, font=(FONT, 8))
+            return
+
+        peak = max(max(up, down) for up, down in hist)
+        peak = max(peak, 1024.0)
+
+        def points(index):
+            out = []
+            for i, pair in enumerate(hist):
+                x = left + plot_w * i / (len(hist) - 1)
+                y = top + plot_h * (1 - pair[index] / peak)
+                out.extend((x, y))
+            return out
+
+        canvas.create_line(*points(0), fill=ACCENT, width=2)
+        canvas.create_line(*points(1), fill="#c77c1f", width=2)
+        canvas.create_text(left + 2, top + 1, text=f"峰值 {fmt_bps(peak)}",
+                           fill=MUTED, font=(MONO, 7), anchor="nw")
+
     # ---------------- 接入信息 ----------------
 
     def _page_access(self):
@@ -703,6 +1189,10 @@ class App:
         self.root.clipboard_append(text)
         self.hint.config(text=f"已复制：{text}")
 
+    def open_logs(self):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        os.startfile(LOG_DIR)
+
     def copy_gb(self):
         s = self.status or {}
         svc = (s.get("services") or {}).get("gb28181") or {}
@@ -712,10 +1202,6 @@ class App:
             f"通道ID {svc.get('channel_id', '')}"
         )
         self.copy(text)
-
-    def open_url(self, url):
-        import webbrowser
-        webbrowser.open(url)
 
     # ---------------- 配置 ----------------
 
@@ -774,10 +1260,11 @@ class App:
 
         def work():
             try:
-                data = http_json(f"/api/config?name={which}.json", timeout=6)
+                data = core.load_json(f"{which}.json", {}) or {}
                 self.root.after(0, lambda: self._render_form(which, data))
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda: self.cfg_hint.config(text=f"加载失败：{exc}"))
+                self.root.after(0, lambda e=exc: self.cfg_hint.config(
+                    text=f"加载失败：{e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -837,11 +1324,13 @@ class App:
 
         def work():
             try:
-                http_json("/api/config", {"name": f"{which}.json", "data": data}, timeout=8)
+                core.save_json(f"{which}.json", data)
+                core.invalidate_status()
                 self.root.after(0, lambda: self.cfg_hint.config(
                     text="已保存。重启对应服务后生效。"))
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda: self.cfg_hint.config(text=f"保存失败：{exc}"))
+                self.root.after(0, lambda e=exc: self.cfg_hint.config(
+                    text=f"保存失败：{e}"))
             finally:
                 self.root.after(0, lambda: self.btn_save.config(state="normal"))
 
@@ -900,36 +1389,12 @@ class App:
     def _fetch_log(self):
         name = self.log_name
         try:
-            data = http_json(f"/api/logs?name={name}", timeout=6)
+            text = core.tail_log(name)
             if name == self.log_name:
-                self.log_cache = data.get("log", "")
+                self.log_cache = text
                 self.log_seq += 1
         except Exception:  # noqa: BLE001
             pass
-
-    # ---------------- 控制台生命周期 ----------------
-
-    def _ensure_console(self):
-        if console_alive():
-            self._console_owned = False
-            return
-        os.makedirs(LOG_DIR, exist_ok=True)
-        logf = open(os.path.join(LOG_DIR, "console.log"), "ab")
-        try:
-            self.console_proc = subprocess.Popen(
-                [sys.executable, "-u", os.path.join("web", "console_server.py")],
-                cwd=ROOT, stdout=logf, stderr=subprocess.STDOUT,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            self._console_owned = True
-        except OSError as exc:
-            log(f"console start failed: {exc}")
-            self._console_owned = False
-            return
-        for _ in range(40):
-            if port_open(8090):
-                return
-            time.sleep(0.25)
 
     # ---------------- 轮询 ----------------
 
@@ -937,10 +1402,16 @@ class App:
         def loop():
             while not self.stopping:
                 try:
-                    self.status = http_json("/api/status", timeout=4)
-                except Exception:  # noqa: BLE001
+                    self.status = core.status()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"status failed: {exc}")
                     self.status = None
-                time.sleep(2)
+                try:
+                    self.traffic = core.traffic()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"traffic failed: {exc}")
+                    self.traffic = None
+                time.sleep(1)
 
         threading.Thread(target=loop, daemon=True).start()
 
@@ -949,6 +1420,8 @@ class App:
             self.root.after(600, self._tick)
             return
         self._render_status()
+        if self.page == "traffic":
+            self._render_traffic()
         now = time.time()
         if self.page == "logs" and self.auto_var.get() and now - self.log_last_fetch > 1.5:
             self.log_last_fetch = now
@@ -960,7 +1433,7 @@ class App:
     def _render_status(self):
         s = self.status
         if not s:
-            self.side_state.config(text="控制台未连接", fg=BAD)
+            self.side_state.config(text="状态读取失败", fg=BAD)
             self.side_ip.config(text="")
             for key, row in self.svc_rows.items():
                 row["dot"].config(fg=BAD)
@@ -984,7 +1457,7 @@ class App:
                 self._last_tip = tip
         self.info_ip.config(text=ip)
         self.info_run.config(text=s.get("time", "-"))
-        self.info_ver.config(text="已连接")
+        self.info_ver.config(text="本地直连")
 
         for key, row in self.svc_rows.items():
             svc = services.get(key) or {}
@@ -1025,6 +1498,7 @@ class App:
             text="已注册" if gb.get("registered") else ("运行中" if gb.get("running") else "未运行"),
             fg=OK if gb.get("registered") else MUTED,
         )
+        self._render_ptz_state()
 
     def _render_log(self):
         content = self.log_cache
@@ -1067,11 +1541,12 @@ class App:
         def work():
             try:
                 if running:
-                    http_json("/api/stop", {"service": key}, timeout=30)
+                    core.stop_service(key)
                 else:
-                    http_json("/api/start", {"service": key}, timeout=40)
+                    core.start_service(key)
                 time.sleep(1)
-                self.status = http_json("/api/status", timeout=4)
+                core.invalidate_status()
+                self.status = core.status(force=True)
             except Exception as exc:  # noqa: BLE001
                 log(f"toggle {key} failed: {exc}")
                 self.root.after(0, lambda e=exc: self.hint.config(text=f"操作失败：{e}"))
@@ -1090,14 +1565,17 @@ class App:
             order = ("rtsp", "onvif", "gb28181") if action == "启动" else ("gb28181", "onvif", "rtsp")
             for key in order:
                 try:
-                    path = "/api/start" if action == "启动" else "/api/stop"
-                    http_json(path, {"service": key}, timeout=40)
+                    if action == "启动":
+                        core.start_service(key)
+                    else:
+                        core.stop_service(key)
                 except Exception as exc:  # noqa: BLE001
                     log(f"{action} {key} failed: {exc}")
                 time.sleep(0.8)
             time.sleep(2)
+            core.invalidate_status()
             try:
-                self.status = http_json("/api/status", timeout=4)
+                self.status = core.status(force=True)
             except Exception:  # noqa: BLE001
                 pass
             self.root.after(0, lambda: self._set_busy(False, ""))
@@ -1166,24 +1644,13 @@ class App:
         def work():
             self.stopping = True
             self.stop_preview()
+            self.stop_ptz_move()
+            time.sleep(0.3)
             for key in ("gb28181", "onvif", "rtsp"):
                 try:
-                    http_json("/api/stop", {"service": key}, timeout=15)
-                except Exception:  # noqa: BLE001
-                    pass
-            time.sleep(0.8)
-            for pid in pids_on_port(8090):
-                try:
-                    subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                                   capture_output=True, timeout=5,
-                                   creationflags=CREATE_NO_WINDOW)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            if self.console_proc and self.console_proc.poll() is None:
-                try:
-                    self.console_proc.terminate()
-                except OSError:
-                    pass
+                    core.stop_service(key)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"stop {key} failed: {exc}")
             if self.tray:
                 try:
                     self.tray.remove()
@@ -1193,8 +1660,6 @@ class App:
             self.root.after(0, self.root.destroy)
 
         threading.Thread(target=work, daemon=True).start()
-
-    CONSOLE_URL = CONSOLE
 
 
 def single_instance():
@@ -1208,9 +1673,8 @@ def single_instance():
 
 
 def selftest():
-    print("console alive:", console_alive())
     try:
-        print(json.dumps(http_json("/api/status", timeout=3), ensure_ascii=False, indent=2))
+        print(json.dumps(core.status(force=True), ensure_ascii=False, indent=2))
     except Exception as exc:  # noqa: BLE001
         print("status failed:", exc)
 

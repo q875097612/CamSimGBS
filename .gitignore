@@ -1,5 +1,6 @@
 # 运行时产物
 logs/
+runtime/
 *.log
 
 # 二进制依赖，体积大，按 README 自行准备

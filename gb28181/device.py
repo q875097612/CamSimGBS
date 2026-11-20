@@ -25,10 +25,18 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_PATH = os.path.join(ROOT, "config", "gb28181.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from ptz import PtzController, parse_ptz_cmd  # noqa: E402
+
+ROOT = os.path.dirname(HERE)
+CONFIG_PATH = (os.environ.get("USB_SIM_GB_CONFIG")
+               or os.path.join(ROOT, "config", "gb28181.json"))
 LOG_DIR = os.path.join(ROOT, "logs")
+RUNTIME_DIR = os.path.join(ROOT, "runtime")
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -80,6 +88,14 @@ XML_HEAD = f'<?xml version="1.0" encoding="{XML_CHARSET}"?>\r\n'
 
 UA = "USB-Camera-Simulator/1.0"
 
+# GB28181 平台下发云台时与本地控制口共用同一个状态机
+PTZ = PtzController(os.path.join(RUNTIME_DIR, "gb_ptz.json"))
+PLAYBACK_PATH = os.path.join(RUNTIME_DIR, "gb_playback.json")
+CONTROL_PORT = int(DEV.get("control_port", 15091))
+
+current_session = {"mode": "idle", "start": None, "end": None,
+                   "started_at": None, "target": None}
+
 
 def detect_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -112,6 +128,35 @@ stop_event = threading.Event()
 stream_thread = None
 stream_proc = None
 stream_lock = threading.Lock()
+
+TRAFFIC_LOCK = threading.Lock()
+TRAFFIC = {
+    "tx_bytes": 0,
+    "rx_bytes": 0,
+    "sip_tx": 0,
+    "sip_rx": 0,
+    "rtp_bytes": 0,
+    "rtp_packets": 0,
+}
+
+
+def _traffic_add(tx=0, rx=0, rtp=0, packets=0):
+    with TRAFFIC_LOCK:
+        TRAFFIC["tx_bytes"] += tx
+        TRAFFIC["rx_bytes"] += rx
+        if rtp:
+            TRAFFIC["rtp_bytes"] += rtp
+            TRAFFIC["rtp_packets"] += packets
+
+
+def send_sip(data, addr):
+    try:
+        sock.sendto(data, addr)
+        _traffic_add(tx=len(data), rx=0)
+        with TRAFFIC_LOCK:
+            TRAFFIC["sip_tx"] += len(data)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -163,7 +208,7 @@ def build_register(cseq: int, auth: str = None) -> bytes:
 def send_register(auth: str = None):
     cseq = next_cseq()
     log(f"[SIP] REGISTER -> {SERVER_IP}:{SERVER_PORT} (CSeq {cseq})")
-    sock.sendto(build_register(cseq, auth), (SERVER_IP, SERVER_PORT))
+    send_sip(build_register(cseq, auth), (SERVER_IP, SERVER_PORT))
 
 
 def handle_401(headers):
@@ -218,7 +263,7 @@ def build_message(body: str, cseq: int, to_id: str = None) -> bytes:
 
 
 def send_message(body: str):
-    sock.sendto(build_message(body, next_cseq()), (SERVER_IP, SERVER_PORT))
+    send_sip(build_message(body, next_cseq()), (SERVER_IP, SERVER_PORT))
 
 
 def send_keepalive():
@@ -259,7 +304,7 @@ def build_response(req, code: int, reason: str, body: str = "", content_type: st
 
 
 def reply(addr, req, code=200, reason="OK", body="", content_type=None):
-    sock.sendto(build_response(req, code, reason, body, content_type), addr)
+    send_sip(build_response(req, code, reason, body, content_type), addr)
 
 
 # --------------------------------------------------------------------------
@@ -322,16 +367,110 @@ def on_device_status(sn):
     log("[SIP] DeviceStatus 应答")
 
 
-def on_record_info(sn):
-    # 模拟设备无本地录像，返回空列表，避免平台等待超时
-    body = (
+def _text_of(body, tag):
+    m = re.search(rf"<{tag}>(.*?)</{tag}>", body, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def _parse_time(text, default):
+    text = (text or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return default
+
+
+def _write_runtime(name, data):
+    try:
+        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        path = os.path.join(RUNTIME_DIR, name)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _record_segments(body=""):
+    """按查询时间段生成假录像段，最多 8 段、每段 2 小时。"""
+    now = datetime.now()
+    default_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = _parse_time(_text_of(body, "StartTime"), default_start)
+    end = _parse_time(_text_of(body, "EndTime"), now)
+    if end <= start:
+        start, end = default_start, now
+    if end - start > timedelta(hours=24):
+        start = end - timedelta(hours=24)
+    segments = []
+    cursor = start
+    step = timedelta(hours=2)
+    while cursor < end and len(segments) < 8:
+        seg_end = min(cursor + step, end)
+        if seg_end - cursor >= timedelta(minutes=5):
+            segments.append((cursor, seg_end))
+        cursor = seg_end
+    return segments
+
+
+def on_record_info(sn, body=""):
+    segments = _record_segments(body)
+    items = "".join(
+        f"<Item><DeviceID>{CHANNEL_ID}</DeviceID><Name>{CHANNEL_NAME}</Name>"
+        f"<StartTime>{start:%Y-%m-%dT%H:%M:%S}</StartTime>"
+        f"<EndTime>{end:%Y-%m-%dT%H:%M:%S}</EndTime>"
+        "<Secrecy>0</Secrecy><Type>time</Type></Item>"
+        for start, end in segments
+    )
+    resp = (
         XML_HEAD
         + f"<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN>"
         f"<DeviceID>{CHANNEL_ID}</DeviceID><Name>{CHANNEL_NAME}</Name>"
-        f"<SumNum>0</SumNum><RecordList Num=\"0\"></RecordList></Response>"
+        f"<SumNum>{len(segments)}</SumNum>"
+        f'<RecordList Num="{len(segments)}">{items}</RecordList></Response>'
     )
-    send_message(body)
-    log("[SIP] RecordInfo 应答（无录像）")
+    send_message(resp)
+    _write_runtime("gb_records.json", {
+        "segments": [
+            {"start": s.strftime("%Y-%m-%dT%H:%M:%S"),
+             "end": e.strftime("%Y-%m-%dT%H:%M:%S")}
+            for s, e in segments
+        ],
+        "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    log(f"[SIP] RecordInfo 应答（{len(segments)} 段）")
+
+
+def on_device_control(sn, body):
+    device_id = _text_of(body, "DeviceID") or DEVICE_ID
+    ptz_cmd = _text_of(body, "PTZCmd")
+    if ptz_cmd:
+        parsed = parse_ptz_cmd(ptz_cmd)
+        desc = PTZ.handle_command(parsed)
+        log(f"[CTRL] PTZCmd {ptz_cmd} -> {desc}")
+    elif "TeleBoot" in body:
+        log("[CTRL] TeleBoot（模拟设备忽略重启）")
+    elif "RecordCmd" in body:
+        log(f"[CTRL] RecordCmd {_text_of(body, 'RecordCmd')}")
+    elif "GuardCmd" in body:
+        log(f"[CTRL] GuardCmd {_text_of(body, 'GuardCmd')}")
+    elif "AlarmCmd" in body:
+        log(f"[CTRL] AlarmCmd {_text_of(body, 'AlarmCmd')}")
+    elif "IFameCmd" in body:
+        log(f"[CTRL] IFameCmd {_text_of(body, 'IFameCmd')}")
+    elif "DragZoom" in body:
+        log("[CTRL] DragZoom")
+    else:
+        log("[CTRL] DeviceControl 未识别指令")
+
+    resp = (
+        XML_HEAD
+        + f"<Response><CmdType>DeviceControl</CmdType><SN>{sn}</SN>"
+        f"<DeviceID>{device_id}</DeviceID><Result>OK</Result></Response>"
+    )
+    send_message(resp)
 
 
 # --------------------------------------------------------------------------
@@ -344,6 +483,9 @@ def parse_sdp(sdp: str):
     pt = PAYLOAD_TYPE
     ssrc = None
     tcp = False
+    session = ""
+    t_start = t_end = None
+    url = ""
     for line in sdp.splitlines():
         line = line.strip()
         if line.startswith("c=IN IP4 "):
@@ -363,6 +505,14 @@ def parse_sdp(sdp: str):
         elif line.startswith("a=setup:"):
             if "passive" in line:
                 tcp = True
+        elif line.startswith("s="):
+            session = line[2:].strip()
+        elif line.startswith("t="):
+            parts = line[2:].split()
+            if len(parts) >= 2:
+                t_start, t_end = parts[0], parts[1]
+        elif line.startswith("u="):
+            url = line[2:].strip()
     if ssrc:
         try:
             ssrc_int = int(ssrc, 10) if ssrc.isdigit() else int(ssrc, 16)
@@ -370,7 +520,17 @@ def parse_sdp(sdp: str):
             ssrc_int = random.randint(1, 0xFFFFFFFF)
     else:
         ssrc_int = random.randint(1, 0xFFFFFFFF)
-    return ip, port, pt, ssrc_int & 0xFFFFFFFF, tcp
+    return {
+        "ip": ip,
+        "port": port,
+        "pt": pt,
+        "ssrc": ssrc_int & 0xFFFFFFFF,
+        "tcp": tcp,
+        "session": session,
+        "start": t_start,
+        "end": t_end,
+        "url": url,
+    }
 
 
 class PSFixer:
@@ -427,9 +587,11 @@ class PSFixer:
         return bytes(out)
 
 
-def stream_worker(ip, port, pt, ssrc, tcp=False):
+def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live"):
     global stream_proc
-    log(f"[MEDIA] 开始推流 -> {ip}:{port} {'TCP' if tcp else 'UDP'} PT={pt} SSRC={ssrc:08X}")
+    label = "回放" if mode == "playback" else "实时"
+    log(f"[MEDIA] 开始{label}推流 -> {ip}:{port} "
+        f"{'TCP' if tcp else 'UDP'} PT={pt} SSRC={ssrc:08X}")
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp", "-i", RTSP_URL,
@@ -475,11 +637,15 @@ def stream_worker(ip, port, pt, ssrc, tcp=False):
                 pkt = struct.pack("!BBHII", 0x80, pt, seq, ts, ssrc) + data
                 try:
                     if tcp:
-                        snd.sendall(struct.pack("!H", len(pkt)) + pkt)
+                        frame = struct.pack("!H", len(pkt)) + pkt
+                        snd.sendall(frame)
+                        sent_bytes = len(frame)
                     else:
                         snd.sendto(pkt, (ip, port))
+                        sent_bytes = len(pkt)
                 except OSError:
                     break
+                _traffic_add(tx=sent_bytes, rtp=len(pkt), packets=1)
                 seq = (seq + 1) & 0xFFFF
                 sent += 1
             if sent - last_log >= 500:
@@ -496,15 +662,15 @@ def stream_worker(ip, port, pt, ssrc, tcp=False):
             pass
         with stream_lock:
             stream_proc = None
-        log("[MEDIA] 推流结束")
+        log(f"[MEDIA] {label}推流结束")
 
 
-def start_stream(ip, port, pt, ssrc, tcp=False):
+def start_stream(ip, port, pt, ssrc, tcp=False, mode="live"):
     global stream_thread
     stop_stream()
     stop_event.clear()
     stream_thread = threading.Thread(
-        target=stream_worker, args=(ip, port, pt, ssrc, tcp), daemon=True)
+        target=stream_worker, args=(ip, port, pt, ssrc, tcp, mode), daemon=True)
     stream_thread.start()
 
 
@@ -539,18 +705,24 @@ def handle_request(msg, addr):
         elif ctype == "DeviceStatus":
             on_device_status(sn)
         elif ctype == "RecordInfo":
-            on_record_info(sn)
+            on_record_info(sn, msg["body"])
+        elif ctype == "DeviceControl":
+            on_device_control(sn, msg["body"])
         else:
             log(f"[SIP] MESSAGE {ctype or 'unknown'}")
         reply(addr, msg)
 
     elif method == "INVITE":
         sdp = msg["body"]
-        ip, port, pt, ssrc, tcp = parse_sdp(sdp)
+        media = parse_sdp(sdp)
+        ip, port = media["ip"], media["port"]
+        pt, ssrc, tcp = media["pt"], media["ssrc"], media["tcp"]
+        playback = media["session"].lower() == "playback" or "s=playback" in sdp.lower()
         if TARGET_IP_OVERRIDE and ip != TARGET_IP_OVERRIDE:
             log(f"[SIP] SDP 收流地址 {ip} 改写为 {TARGET_IP_OVERRIDE}")
             ip = TARGET_IP_OVERRIDE
-        log(f"[SIP] INVITE 点播 -> 目标 {ip}:{port} ({'TCP' if tcp else 'UDP'})")
+        label = "回放" if playback else "点播"
+        log(f"[SIP] INVITE {label} -> 目标 {ip}:{port} ({'TCP' if tcp else 'UDP'})")
         if not ip or not port:
             reply(addr, msg, 488, "Not Acceptable Here")
             return
@@ -558,7 +730,7 @@ def handle_request(msg, addr):
         answer_lines = [
             "v=0",
             f"o={CHANNEL_ID} 0 0 IN IP4 {LOCAL_IP}",
-            "s=Play",
+            f"s={'Playback' if playback else 'Play'}",
             f"c=IN IP4 {LOCAL_IP}",
             "t=0 0",
             m_line,
@@ -572,7 +744,19 @@ def handle_request(msg, addr):
         answer_lines.append(f"y={ssrc:010d}")
         answer = "\r\n".join(answer_lines) + "\r\n"
         reply(addr, msg, 200, "OK", answer, "application/sdp")
-        start_stream(ip, port, pt, ssrc, tcp)
+
+        current_session.update({
+            "mode": "playback" if playback else "live",
+            "start": media["start"],
+            "end": media["end"],
+            "url": media["url"],
+            "started_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            "target": f"{ip}:{port}",
+        })
+        _write_runtime("gb_playback.json",
+                       dict(current_session, active=True))
+        start_stream(ip, port, pt, ssrc, tcp,
+                     mode="playback" if playback else "live")
 
     elif method == "ACK":
         log("[SIP] ACK")
@@ -580,6 +764,12 @@ def handle_request(msg, addr):
     elif method == "BYE":
         log("[SIP] BYE 停止推流")
         stop_stream()
+        current_session.update({"mode": "idle", "start": None, "end": None,
+                                "url": "", "target": None})
+        _write_runtime("gb_playback.json", {
+            "active": False, "mode": "idle",
+            "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        })
         reply(addr, msg)
 
     elif method == "OPTIONS":
@@ -612,6 +802,127 @@ def handle_response(msg):
 
 
 # --------------------------------------------------------------------------
+# 本地控制口（桌面客户端用，不经过上级平台）
+# --------------------------------------------------------------------------
+
+def _control_reply(conn, payload):
+    try:
+        conn.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def _control_conn(conn):
+    with conn:
+        conn.settimeout(3)
+        data = b""
+        while b"\n" not in data and len(data) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            return
+        try:
+            payload = json.loads(data.split(b"\n")[0].decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            _control_reply(conn, {"ok": False, "error": "invalid json"})
+            return
+
+        cmd = payload.get("cmd")
+        if cmd == "ptz":
+            direction = str(payload.get("direction") or "stop")
+            if direction == "stop":
+                PTZ.stop()
+                desc = "停止"
+            else:
+                try:
+                    speed = int(payload.get("speed", 128))
+                except (TypeError, ValueError):
+                    speed = 128
+                PTZ.move(direction, speed)
+                desc = f"{direction} speed={speed}"
+            log(f"[CTRL] 本地 {desc}")
+            _control_reply(conn, {"ok": True, "result": desc,
+                                  "state": PTZ.snapshot()})
+        elif cmd == "preset":
+            action = str(payload.get("action") or "")
+            try:
+                index = int(payload.get("index", 1))
+            except (TypeError, ValueError):
+                index = 1
+            if action == "set":
+                PTZ.set_preset(index)
+                desc = f"设置预置位 {index}"
+            elif action == "remove":
+                PTZ.remove_preset(index)
+                desc = f"删除预置位 {index}"
+            elif action == "goto":
+                ok = PTZ.goto_preset(index)
+                desc = f"调用预置位 {index}" if ok else f"预置位 {index} 不存在"
+                log(f"[CTRL] 本地 {desc}")
+                _control_reply(conn, {"ok": ok, "result": desc,
+                                      "state": PTZ.snapshot()})
+                return
+            else:
+                _control_reply(conn, {"ok": False,
+                                      "error": f"unknown action {action}"})
+                return
+            log(f"[CTRL] 本地 {desc}")
+            _control_reply(conn, {"ok": True, "result": desc,
+                                  "state": PTZ.snapshot()})
+        elif cmd == "status":
+            _control_reply(conn, {"ok": True, "state": PTZ.snapshot()})
+        else:
+            _control_reply(conn, {"ok": False, "error": f"unknown cmd {cmd}"})
+
+
+def control_worker():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("127.0.0.1", CONTROL_PORT))
+        srv.listen(8)
+    except OSError as exc:
+        log(f"[CTRL] 本地控制口 {CONTROL_PORT} 不可用: {exc}")
+        return
+    srv.settimeout(1.0)
+    log(f"[CTRL] 本地控制口 127.0.0.1:{CONTROL_PORT}")
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        threading.Thread(target=_control_conn, args=(conn,), daemon=True).start()
+    srv.close()
+
+
+def traffic_worker():
+    last_tx = last_rx = 0
+    last = time.time()
+    while True:
+        time.sleep(1)
+        now = time.time()
+        dt = max(0.2, now - last)
+        last = now
+        with TRAFFIC_LOCK:
+            snapshot = dict(TRAFFIC)
+        tx = snapshot["tx_bytes"]
+        rx = snapshot["rx_bytes"]
+        snapshot.update({
+            "up_bps": max(0.0, (tx - last_tx) / dt),
+            "down_bps": max(0.0, (rx - last_rx) / dt),
+            "mode": current_session.get("mode") or "idle",
+            "target": current_session.get("target") or "",
+            "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        })
+        last_tx, last_rx = tx, rx
+        _write_runtime("gb_traffic.json", snapshot)
+
+
+# --------------------------------------------------------------------------
 # 主循环
 # --------------------------------------------------------------------------
 
@@ -623,8 +934,11 @@ def main():
     log(f" 通道 ID  : {CHANNEL_ID}")
     log(f" 媒体源   : {RTSP_URL}")
     log(f" 协议版本 : GB/T 28181-{PROTOCOL_VERSION}  (X-GB-Ver {GB_VER})")
+    log(f" 云台控制 : 平台 PTZCmd + 本地 127.0.0.1:{CONTROL_PORT}")
     log("=" * 60)
 
+    threading.Thread(target=control_worker, daemon=True).start()
+    threading.Thread(target=traffic_worker, daemon=True).start()
     send_register()
 
     last_keepalive = 0.0
@@ -644,6 +958,9 @@ def main():
             continue
 
         if data:
+            _traffic_add(rx=len(data))
+            with TRAFFIC_LOCK:
+                TRAFFIC["sip_rx"] += len(data)
             msg = parse_sip(data)
             if msg["start"].startswith("SIP/2.0"):
                 handle_response(msg)

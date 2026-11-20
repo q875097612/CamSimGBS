@@ -18,7 +18,9 @@ USB Camera ── ffmpeg ──→ MediaMTX
 
 ```
 usb-camera-sim/
-├─ sim_shell.py            桌面客户端（概览/预览/接入/配置/日志）
+├─ sim_shell.py            桌面客户端（概览/预览/云台/链路/接入/配置/日志）
+├─ core.py                 服务管理核心（启停、状态、流量汇总）
+├─ ui_tray.py              Windows 托盘图标与右键菜单
 ├─ bin/
 │  ├─ mediamtx/            MediaMTX v1.21.4（RTSP 服务）
 │  └─ easygbd/             EasyGBD 官方包（备用方案，未启用）
@@ -26,11 +28,11 @@ usb-camera-sim/
 │  ├─ mediamtx.yml         RTSP 服务配置
 │  ├─ onvif.json           ONVIF 设备参数
 │  └─ gb28181.json         GB28181 平台参数（需填写）
-├─ onvif/onvif_server.py   ONVIF Profile S 设备端（Python 标准库）
-├─ gb28181/device.py       GB28181 设备端（SIP + PS/RTP）
-├─ web/
-│  ├─ console_server.py    Web 控制台后端（状态/启停/预览/配置/日志）
-│  └─ index.html           控制台界面
+├─ onvif/onvif_server.py   ONVIF Profile S 设备端（含 PTZ）
+├─ gb28181/
+│  ├─ device.py            GB28181 设备端（SIP + PS/RTP + 回放 + DeviceControl）
+│  └─ ptz.py               国标 PTZCmd 解析与云台状态机
+├─ runtime/                运行期状态（云台位置、预置位、流量，自动生成）
 ├─ scripts/
 │  ├─ start-shell.ps1      启动桌面外壳（无黑框）
 │  ├─ start-shell.vbs      双击启动桌面外壳
@@ -38,9 +40,12 @@ usb-camera-sim/
 │  ├─ stop.ps1             停止
 │  ├─ 01-rtsp.ps1          仅启动 RTSP 推流（前台）
 │  ├─ test_discovery.py    测试 WS-Discovery
+│  ├─ shot-page.ps1        按页面截图自检
 │  ├─ click_start.ps1      EasyGBD GUI 辅助（备用）
 │  └─ click_xy.ps1         鼠标点击辅助
-├─ tests/mock_platform.py  本地假 GB28181 平台（闭环自测）
+├─ tests/
+│  ├─ mock_platform.py     本地假 GB28181 平台（闭环自测）
+│  └─ test_ptz.py          云台与流量回归自测
 └─ logs/                   运行日志
 ```
 
@@ -70,11 +75,30 @@ powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
 |---|---|
 | 概览 | 三协议状态、单行启停、全部启停、本机信息 |
 | 预览 | 本机 RTSP 实时画面，切走自动停流 |
+| 云台 | ONVIF / GB28181 方向、变倍、预置位，按协议独立控制 |
+| 链路 | 采集 / RTSP / ONVIF / GB28181 的实时上行、下行、连接与累计流量 |
 | 接入 | RTSP / ONVIF / 快照 / GB28181 地址，一键复制 |
 | 配置 | ONVIF 与 GB28181 参数在线编辑，保存即写回 config |
 | 日志 | 四路日志切换，默认自动刷新 |
 
 窗口依赖 Python 标准库 `tkinter`，不需要额外安装。
+
+### 云台
+
+- ONVIF：直接调用 `http://<IP>:8000/onvif/ptz_service`，支持方向、变倍、Absolute/Relative/ContinuousMove 和 16 个预置位。
+- GB28181：平台下发 `DeviceControl/PTZCmd` 与客户端本地控制口共用同一状态机；客户端通过 `127.0.0.1:15091` 控制。
+- 预置位和当前位置保存在 `runtime/`，重启服务后不丢。
+
+### 链路流量
+
+按设备视角统计：**上行 = 设备发出，下行 = 设备接收**。
+
+| 通路 | 数据来源 |
+|---|---|
+| 摄像头采集 | MediaMTX 的 `inboundBytes` |
+| RTSP 下发 | MediaMTX 的 `outboundBytes` 与读者数 |
+| ONVIF | `runtime/onvif_traffic.json`（HTTP 请求/响应字节） |
+| GB28181 | `runtime/gb_traffic.json`（SIP + PS/RTP 字节） |
 
 ### 托盘
 
@@ -84,7 +108,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
 |---|---|
 | 关闭窗口 | 收进托盘，服务继续运行，首次会提示 |
 | 双击托盘图标 | 显示主窗口 |
-| 右键托盘图标 | 显示主窗口 / 启动全部 / 停止全部 / 打开网页控制台 / 退出 |
+| 右键托盘图标 | 显示主窗口 / 启动全部 / 停止全部 / 打开日志目录 / 退出 |
 
 只有托盘菜单里的「退出」会停止所有服务并结束进程。Windows 11 可能把新图标折叠在任务栏的 `^` 溢出区，拖出来即可固定。
 
@@ -100,14 +124,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -WithGB28181
 powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 ```
 
-Web 控制台地址：**http://127.0.0.1:8090**（控制台自身也可以用 `python -u web\console_server.py` 前台启动）。
-
-控制台提供：
-
-- 实时画面（MJPEG，不需要额外播放器）
-- RTSP / ONVIF / GB28181 三个服务的启动、停止、重启
-- 国标参数与设备参数在线编辑
-- 三路运行日志切换查看
+客户端是唯一入口，不再提供 Web 控制台，也不再监听 8090。
 
 启动后本机地址（以实际网卡为准）：
 
@@ -210,6 +227,10 @@ python scripts\test_discovery.py
 python tests\mock_platform.py
 # 另开一个窗口
 python gb28181\device.py
+
+# 4. 云台与流量回归（需要服务已启动）
+python tests\test_ptz.py
+python tests\test_ptz.py --unit   # 只跑解析和状态机
 ```
 
 正常时假平台会输出：
