@@ -28,6 +28,13 @@ import urllib.parse
 import urllib.request
 from tkinter import messagebox
 
+try:
+    from ui_tray import HAS_TRAY, Tray, make_icon
+except Exception:  # noqa: BLE001
+    HAS_TRAY = False
+    Tray = None
+    make_icon = None
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(ROOT, "logs")
 CONSOLE = "http://127.0.0.1:8090"
@@ -243,6 +250,12 @@ class App:
         self._ensure_console()
         self._start_poll()
         self.root.after(200, self._tick)
+
+        self.tray = None
+        self._last_tip = ""
+        self._tray_hint = False
+        self._quitting = False
+        self.root.after(300, self._init_tray)
 
     # ---------------- 布局 ----------------
 
@@ -475,6 +488,9 @@ class App:
 
         self.hint = tk.Label(p, text="", bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
         self.hint.pack(fill="x", pady=(S(10), S(0)))
+        tk.Label(p, text="关闭窗口会收进托盘，右键托盘图标可显示窗口或退出。",
+                 bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(
+            fill="x", pady=(S(4), S(0)))
         return page
 
     def _info_item(self, parent, title, value):
@@ -961,6 +977,11 @@ class App:
                                fg=OK if running == 3 else MUTED)
         self.side_ip.config(text=ip)
         self.root.title(f"USB Camera Simulator — {running}/3 运行中")
+        if self.tray:
+            tip = f"USB Camera Simulator — {running}/3 运行中"
+            if tip != self._last_tip:
+                self.tray.set_tip(tip)
+                self._last_tip = tip
         self.info_ip.config(text=ip)
         self.info_run.config(text=s.get("time", "-"))
         self.info_ver.config(text="已连接")
@@ -1089,13 +1110,57 @@ class App:
     def on_stop_all(self):
         self._run_all("停止")
 
-    # ---------------- 退出 ----------------
+    # ---------------- 托盘与退出 ----------------
+
+    def _init_tray(self):
+        if not HAS_TRAY or Tray is None:
+            return
+        try:
+            icon = make_icon(os.path.join(ROOT, "assets", "icon.ico"))
+            self.tray = Tray(self, self.root, icon)
+            self.tray.add()
+            log("tray ready")
+        except Exception as exc:  # noqa: BLE001
+            log(f"tray init failed: {exc}")
+            self.tray = None
+
+    def running_count(self):
+        services = (self.status or {}).get("services") or {}
+        return sum(1 for key in SERVICE_META
+                   if (services.get(key) or {}).get("running"))
+
+    def hide_window(self):
+        self.root.withdraw()
+
+    def restore_window(self):
+        log(f"restore requested state={self.root.state()}")
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+            log(f"restored state={self.root.state()}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"restore failed: {exc}")
 
     def on_close(self):
-        if self.busy:
+        if self.tray and not self._quitting:
+            self.hide_window()
+            if not self._tray_hint:
+                self._tray_hint = True
+                self.tray.balloon(
+                    "已收进托盘",
+                    "右键托盘图标可显示窗口、启停服务或退出",
+                )
             return
-        if not messagebox.askyesno("退出", "停止所有服务并关闭模拟器？", parent=self.root):
+        self.quit_app()
+
+    def quit_app(self):
+        if self._quitting:
             return
+        self._quitting = True
         self._set_busy(True, "正在停止所有服务…")
 
         def work():
@@ -1119,10 +1184,17 @@ class App:
                     self.console_proc.terminate()
                 except OSError:
                     pass
+            if self.tray:
+                try:
+                    self.tray.remove()
+                except Exception:  # noqa: BLE001
+                    pass
             log("app exit, services stopped")
             self.root.after(0, self.root.destroy)
 
         threading.Thread(target=work, daemon=True).start()
+
+    CONSOLE_URL = CONSOLE
 
 
 def single_instance():
