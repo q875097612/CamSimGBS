@@ -116,12 +116,13 @@ class FlatButton(tk.Frame):
 
     tk.Button 在 Windows 的 flat 模式下边框几乎不可见，
     这里用外框做 1px 边框、内层 Label 做内容，保证按钮边界清晰。
-    支持普通点击、按住持续动作、以及分段选择器的选中态。
+    支持普通点击、按住持续动作、图标、选中态与加载动画。
     """
 
     def __init__(self, parent, text, command=None, kind="secondary",
                  width=None, font_size=9, padx=14, pady=5,
-                 press_command=None, release_command=None):
+                 press_command=None, release_command=None,
+                 icon=None, icon_color=None, icon_size=None):
         self._style = BUTTON_STYLES[kind]
         super().__init__(parent, bg=self._style["border"], bd=0,
                          highlightthickness=0)
@@ -132,10 +133,24 @@ class FlatButton(tk.Frame):
         self.selected = False
         self._kind = kind
         self._font_size = font_size
+        self._base_text = text
+        self._loading = False
+        self._spin_frames = []
+        self._spin_index = 0
+        self._spin_job = None
+        if icon:
+            self._icon_image = load_ui_icon(
+                icon,
+                icon_color or ("white" if kind == "primary" else "dark"),
+                icon_size or S(16))
+        else:
+            self._icon_image = None
         self._label = tk.Label(
-            self, text=text, bg=self._style["bg"], fg=self._style["fg"],
-            font=(FONT, font_size), padx=S(padx), pady=S(pady),
-            cursor="hand2", anchor="center")
+            self, text=self._display_text(text), bg=self._style["bg"],
+            fg=self._style["fg"], font=(FONT, font_size),
+            padx=S(padx), pady=S(pady), cursor="hand2", anchor="center",
+            image=self._icon_image,
+            compound="left" if self._icon_image else "none")
         if width:
             self._label.config(width=width)
         self._label.pack(padx=1, pady=1, fill="both", expand=True)
@@ -143,6 +158,9 @@ class FlatButton(tk.Frame):
         self._label.bind("<ButtonRelease-1>", self._on_release)
         self._label.bind("<Enter>", self._on_enter)
         self._label.bind("<Leave>", self._on_leave)
+
+    def _display_text(self, text):
+        return f"  {text}" if (self._icon_image and text) else text
 
     def _base_bg(self):
         return SELECTED_BG if self.selected else self._style["bg"]
@@ -190,21 +208,60 @@ class FlatButton(tk.Frame):
 
     def config(self, **kw):
         if "text" in kw:
-            self._label.config(text=kw.pop("text"))
+            self._base_text = kw.pop("text")
+            if not self._loading:
+                self._label.config(text=self._display_text(self._base_text))
         if "state" in kw:
             state = kw.pop("state")
             self.enabled = state != "disabled"
-            self._label.config(
-                cursor="arrow" if not self.enabled else "hand2",
-                bg=self._base_bg(),
-                fg=(self._style["disabled"] if not self.enabled
-                    else (ACCENT if self.selected else self._style["fg"])))
+            if not self._loading:
+                self._label.config(
+                    cursor="arrow" if not self.enabled else "hand2",
+                    bg=self._base_bg(),
+                    fg=(self._style["disabled"] if not self.enabled
+                        else (ACCENT if self.selected else self._style["fg"])))
         if "command" in kw:
             self.command = kw.pop("command")
         if kw:
             super().config(**kw)
 
     configure = config
+
+    # ---- 加载动画 ----
+    def set_loading(self, text="处理中", color="muted"):
+        self._loading = True
+        self.enabled = False
+        self._spin_text = text
+        self._spin_index = 0
+        if not self._spin_frames:
+            self._spin_frames = load_spinner_frames(color, S(16))
+        self._label.config(cursor="arrow", fg=self._style["fg"])
+        self._spin_tick()
+
+    def _spin_tick(self):
+        if not self._loading or not self._spin_frames:
+            return
+        self._label.config(
+            image=self._spin_frames[self._spin_index],
+            text=f"  {self._spin_text}", compound="left")
+        self._spin_index = (self._spin_index + 1) % len(self._spin_frames)
+        self._spin_job = self._label.after(80, self._spin_tick)
+
+    def stop_loading(self):
+        if not self._loading:
+            return
+        self._loading = False
+        self.enabled = True
+        if self._spin_job is not None:
+            try:
+                self._label.after_cancel(self._spin_job)
+            except tk.TclError:
+                pass
+            self._spin_job = None
+        self._label.config(
+            cursor="hand2", text=self._display_text(self._base_text),
+            image=self._icon_image or "",
+            compound="left" if self._icon_image else "none")
 
 
 def draw_nav_icon(canvas, name, color, size=None):
@@ -407,6 +464,37 @@ def load_nav_icon(name, color, target):
         return tk.PhotoImage(file=best[1])
     except tk.TclError:
         return None
+
+
+def load_ui_icon(name, color, target):
+    """按目标尺寸挑最接近的界面图标 PNG。"""
+    best = None
+    for size in (16, 20, 24, 32, 48):
+        path = os.path.join(ASSETS_DIR, "ui", f"{name}-{color}-{size}.png")
+        if not os.path.exists(path):
+            continue
+        if best is None or abs(size - target) < abs(best[0] - target):
+            best = (size, path)
+    if best is None:
+        return None
+    try:
+        return tk.PhotoImage(file=best[1])
+    except tk.TclError:
+        return None
+
+
+def load_spinner_frames(color, target):
+    """加载 12 帧旋转动画。"""
+    size = 20 if target <= 22 else 24
+    frames = []
+    for index in range(12):
+        path = os.path.join(
+            ASSETS_DIR, "ui", f"spinner-{color}-{size}-{index}.png")
+        try:
+            frames.append(tk.PhotoImage(file=path))
+        except tk.TclError:
+            break
+    return frames
 
 
 class App:
@@ -666,14 +754,41 @@ class App:
 
     def _button(self, parent, text, cmd, primary=False, width=None,
                 kind=None, padx=14, pady=5,
-                press_command=None, release_command=None):
+                press_command=None, release_command=None, icon=None):
         return FlatButton(
             parent, text, cmd,
             kind=kind or ("primary" if primary else "secondary"),
             width=width, padx=padx, pady=pady,
             press_command=press_command,
             release_command=release_command,
+            icon=icon,
         )
+
+    # ---------------- 提示条 ----------------
+
+    def _hint_bar(self, parent, pady=(10, 0)):
+        bar = tk.Frame(parent, bg=BG)
+        bar.pack(fill="x", pady=(S(pady[0]), S(pady[1])))
+        icon = tk.Label(bar, bg=BG, bd=0, highlightthickness=0)
+        icon.pack(side="left", padx=(S(0), S(6)))
+        text = tk.Label(bar, text="", bg=BG, fg=MUTED, font=(FONT, 8),
+                        anchor="w")
+        text.pack(side="left", fill="x", expand=True)
+        return {"frame": bar, "icon": icon, "text": text}
+
+    def _set_hint(self, text, kind="info", bar=None):
+        bar = bar or self.hint
+        colors = {"info": MUTED, "ok": OK, "error": BAD}
+        names = {"ok": ("check", "success"), "error": ("cross", "danger")}
+        bar["text"].config(text=text, fg=colors.get(kind, MUTED))
+        pair = names.get(kind)
+        if pair:
+            image = load_ui_icon(pair[0], pair[1], S(12))
+            bar["icon"].config(image=image)
+            bar["icon"].image = image
+        else:
+            bar["icon"].config(image="")
+            bar["icon"].image = None
 
     # ---------------- 概览 ----------------
 
@@ -733,8 +848,7 @@ class App:
         self.info_run = self._info_item(row, "设备时间", "-")
         self.info_ver = self._info_item(row, "运行模式", "本地直连")
 
-        self.hint = tk.Label(p, text="", bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
-        self.hint.pack(fill="x", pady=(S(10), S(0)))
+        self.hint = self._hint_bar(p, pady=(10, 0))
         tk.Label(p, text="关闭窗口会收进托盘，右键托盘图标可显示窗口或退出。",
                  bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(
             fill="x", pady=(S(4), S(0)))
@@ -781,15 +895,17 @@ class App:
         pad = tk.Frame(left, bg=CARD)
         pad.pack(pady=(S(14), S(6)), expand=True)
         cells = [
-            ("左上", -0.7, 0.7), ("上", 0.0, 1.0), ("右上", 0.7, 0.7),
-            ("左", -1.0, 0.0), ("停止", 0.0, 0.0), ("右", 1.0, 0.0),
-            ("左下", -0.7, -0.7), ("下", 0.0, -1.0), ("右下", 0.7, -0.7),
+            ("arrow-ul", -0.7, 0.7), ("arrow-u", 0.0, 1.0), ("arrow-ur", 0.7, 0.7),
+            ("arrow-l", -1.0, 0.0), ("stop", 0.0, 0.0), ("arrow-r", 1.0, 0.0),
+            ("arrow-dl", -0.7, -0.7), ("arrow-d", 0.0, -1.0), ("arrow-dr", 0.7, -0.7),
         ]
-        for idx, (label, dx, dy) in enumerate(cells):
+        for idx, (icon_name, dx, dy) in enumerate(cells):
             row, col = divmod(idx, 3)
-            is_stop = label == "停止"
+            is_stop = icon_name == "stop"
             btn = FlatButton(
-                pad, label, width=7, font_size=9, pady=6,
+                pad, "", icon=icon_name,
+                icon_color="danger" if is_stop else "dark",
+                icon_size=S(20), padx=18, pady=8,
                 kind="danger" if is_stop else "secondary",
                 command=self.stop_ptz_move if is_stop else None,
                 press_command=None if is_stop else (
@@ -1078,9 +1194,15 @@ class App:
         frame = tk.Frame(p, bg=BLACK, highlightbackground=LINE, highlightthickness=1)
         frame.pack(fill="both", expand=True, pady=(S(14), S(0)))
 
-        self.preview_lbl = tk.Label(frame, text="无信号", bg=BLACK, fg="#6f7780",
-                                    font=(FONT, 11))
+        self.preview_icon = load_ui_icon("camera-off", "empty", S(48))
+        self.preview_lbl = tk.Label(
+            frame, text="", bg=BLACK, fg="#8b939c", font=(FONT, 10),
+            image=self.preview_icon, compound="top", justify="center")
         self.preview_lbl.pack(fill="both", expand=True)
+        self.preview_spin_frames = []
+        self.preview_spin_index = 0
+        self.preview_spin_job = None
+        self._preview_empty()
 
         bar = tk.Frame(p, bg=BG)
         bar.pack(fill="x", pady=(S(10), S(0)))
@@ -1090,14 +1212,46 @@ class App:
         self.preview_info.pack(side="left", padx=S(12))
         return page
 
+    def _preview_empty(self, text="无信号"):
+        self._preview_stop_spin()
+        self.preview_lbl.config(
+            image=self.preview_icon, text=f"\n{text}", compound="top")
+
+    def _preview_loading(self):
+        if not self.preview_spin_frames:
+            self.preview_spin_frames = load_spinner_frames("muted", S(32))
+        self.preview_spin_index = 0
+        self.preview_lbl.config(text="\n正在连接 RTSP", compound="top")
+        self._preview_spin()
+
+    def _preview_spin(self):
+        if not self.preview_spin_frames:
+            return
+        self.preview_lbl.config(
+            image=self.preview_spin_frames[self.preview_spin_index])
+        self.preview_spin_index = ((self.preview_spin_index + 1)
+                                   % len(self.preview_spin_frames))
+        self.preview_spin_job = self.preview_lbl.after(80, self._preview_spin)
+
+    def _preview_stop_spin(self):
+        if self.preview_spin_job is not None:
+            try:
+                self.preview_lbl.after_cancel(self.preview_spin_job)
+            except tk.TclError:
+                pass
+            self.preview_spin_job = None
+
     def start_preview(self):
         if self.preview_on:
             return
         if not core.tcp_open(8554):
-            self.preview_lbl.config(text="RTSP 未运行，先启动再预览")
+            self._preview_empty("RTSP 未运行\n先启动 RTSP 服务")
+            if hasattr(self, "btn_preview"):
+                self.btn_preview.config(text="开始预览")
             return
         self.preview_on = True
         self.btn_preview.config(text="停止预览")
+        self._preview_loading()
         cmd = [
             paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
             "-rtsp_transport", "tcp", "-i", "rtsp://127.0.0.1:8554/live",
@@ -1111,7 +1265,7 @@ class App:
             )
         except OSError as exc:
             self.preview_on = False
-            self.preview_lbl.config(text=f"无法启动 ffmpeg：{exc}")
+            self._preview_empty(f"无法启动 ffmpeg\n{exc}")
             return
         threading.Thread(target=self._preview_reader, daemon=True).start()
         self.root.after(50, self._preview_tick)
@@ -1130,7 +1284,7 @@ class App:
                     pass
         self.preview_img = None
         if hasattr(self, "preview_lbl"):
-            self.preview_lbl.config(image="", text="无信号")
+            self._preview_empty()
         if hasattr(self, "btn_preview"):
             self.btn_preview.config(text="开始预览")
 
@@ -1190,7 +1344,8 @@ class App:
             try:
                 img = tk.PhotoImage(data=frame)
                 self.preview_img = img
-                self.preview_lbl.config(image=img, text="")
+                self._preview_stop_spin()
+                self.preview_lbl.config(image=img, text="", compound="top")
                 self.preview_info.config(
                     text=f"{img.width()}×{img.height()} · {time.strftime('%H:%M:%S')}"
                 )
@@ -1355,8 +1510,12 @@ class App:
 
         hist = self.traffic_hist
         if len(hist) < 2:
-            canvas.create_text(width / 2, height / 2, text="等待采样…",
-                               fill=MUTED, font=(FONT, 8))
+            if not hasattr(self, "_chart_empty_icon"):
+                self._chart_empty_icon = load_ui_icon("empty", "empty", S(28))
+            canvas.create_image(width / 2, height / 2 - S(10),
+                                image=self._chart_empty_icon)
+            canvas.create_text(width / 2, height / 2 + S(16),
+                               text="等待数据", fill=MUTED, font=(FONT, 8))
             return
 
         peak = max(max(up, down) for up, down in hist)
@@ -1405,7 +1564,8 @@ class App:
             entry.config(state="readonly")
             entry.pack(side="left", fill="x", expand=True, ipady=S(4))
             self._button(row, "复制", lambda v=var: self.copy(v.get()),
-                         padx=10, pady=3).pack(side="left", padx=(S(8), S(0)))
+                         padx=10, pady=3, icon="copy").pack(
+                side="left", padx=(S(8), S(0)))
             self.access_vars[key] = (var, entry, tmpl)
 
         gb = self._card(p, pady=(16, 0))
@@ -1432,8 +1592,8 @@ class App:
             val.grid(row=idx, column=1, sticky="w", pady=S(3))
             self.gb_items[key] = val
 
-        self._button(p, "复制国标接入参数", self.copy_gb, primary=True).pack(
-            anchor="w", pady=(S(12), S(0)))
+        self._button(p, "复制国标接入参数", self.copy_gb, primary=True,
+                     icon="copy").pack(anchor="w", pady=(S(12), S(0)))
 
         tip = tk.Label(p, text="提示：ONVIF 用户名密码可不填；国标密码以配置页为准。",
                        bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
@@ -1443,7 +1603,7 @@ class App:
     def copy(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        self.hint.config(text=f"已复制：{text}")
+        self._set_hint(f"已复制：{text}", "ok")
 
     def open_logs(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -1496,7 +1656,8 @@ class App:
 
         bottom = tk.Frame(p, bg=BG)
         bottom.pack(fill="x", pady=(S(10), S(0)))
-        self.btn_save = self._button(bottom, "保存配置", self.save_config, primary=True)
+        self.btn_save = self._button(bottom, "保存配置", self.save_config,
+                                     primary=True, icon="save")
         self.btn_save.pack(side="left")
         self.cfg_hint = tk.Label(bottom, text="", bg=BG, fg=MUTED, font=(FONT, 8))
         self.cfg_hint.pack(side="left", padx=S(12))
@@ -1571,20 +1732,20 @@ class App:
                 value = raw
             set_path(data, path, value)
 
-        self.btn_save.config(state="disabled")
-        self.cfg_hint.config(text="保存中…")
+        self.btn_save.set_loading("保存中")
+        self.cfg_hint.config(text="保存中…", fg=MUTED)
 
         def work():
             try:
                 core.save_json(f"{which}.json", data)
                 core.invalidate_status()
                 self.root.after(0, lambda: self.cfg_hint.config(
-                    text="已保存。重启对应服务后生效。"))
+                    text="已保存。重启对应服务后生效。", fg=OK))
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self.cfg_hint.config(
-                    text=f"保存失败：{e}"))
+                    text=f"保存失败：{e}", fg=BAD))
             finally:
-                self.root.after(0, lambda: self.btn_save.config(state="normal"))
+                self.root.after(0, lambda: self.btn_save.stop_loading())
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1609,7 +1770,7 @@ class App:
         tk.Checkbutton(bar, text="自动刷新", variable=self.auto_var,
                        bg=BG, fg=TEXT, activebackground=BG, selectcolor="#ffffff",
                        font=(FONT, 9)).pack(side="left", padx=(S(8), S(0)))
-        self._button(bar, "清空显示", self.clear_log).pack(side="right")
+        self._button(bar, "清空显示", self.clear_log, icon="trash").pack(side="right")
 
         box = tk.Frame(p, bg=BLACK)
         box.pack(fill="both", expand=True, pady=(S(10), S(0)))
@@ -1764,19 +1925,27 @@ class App:
     def _set_busy(self, busy, hint=""):
         self.busy = busy
         state = "disabled" if busy else "normal"
+        if not busy:
+            for btn in (self.btn_start_all, self.btn_stop_all):
+                btn.stop_loading()
+            for key, row in self.svc_rows.items():
+                if key not in self.row_busy:
+                    row["btn"].stop_loading()
         self.btn_start_all.config(state=state)
         self.btn_stop_all.config(state=state)
         for row in self.svc_rows.values():
             row["btn"].config(state=state)
-        self.hint.config(text=hint)
+        self._set_hint(hint)
 
-    def _row_busy(self, key, busy, text="…"):
+    def _row_busy(self, key, busy, text="启动中"):
+        btn = self.svc_rows[key]["btn"]
         if busy:
             self.row_busy.add(key)
-            self.svc_rows[key]["btn"].config(text=text, state="disabled")
+            btn.set_loading(text)
         else:
             self.row_busy.discard(key)
-            self.svc_rows[key]["btn"].config(state="normal")
+            btn.stop_loading()
+            btn.config(state="normal")
 
     def on_toggle(self, key):
         if self.busy or key in self.row_busy:
@@ -1784,7 +1953,7 @@ class App:
         svc = ((self.status or {}).get("services") or {}).get(key) or {}
         running = bool(svc.get("running"))
         action = "停止" if running else "启动"
-        self._row_busy(key, True)
+        self._row_busy(key, True, "停止中" if running else "启动中")
 
         def work():
             try:
@@ -1797,17 +1966,21 @@ class App:
                 self.status = core.status(force=True)
             except Exception as exc:  # noqa: BLE001
                 log(f"toggle {key} failed: {exc}")
-                self.root.after(0, lambda e=exc: self.hint.config(text=f"操作失败：{e}"))
+                self.root.after(0, lambda e=exc: self._set_hint(
+                    f"操作失败：{e}", "error"))
             finally:
                 self.root.after(0, lambda: self._row_busy(key, False))
 
-        self.hint.config(text=f"正在{action} {SERVICE_META[key][0]}…")
+        self._set_hint(f"正在{action} {SERVICE_META[key][0]}…")
         threading.Thread(target=work, daemon=True).start()
 
     def _run_all(self, action):
         if self.busy:
             return
         self._set_busy(True, f"正在{action}全部服务…")
+        button = self.btn_start_all if action == "启动" else self.btn_stop_all
+        button.set_loading(f"{action}中",
+                           color="white" if action == "启动" else "muted")
 
         def work():
             order = ("rtsp", "onvif", "gb28181") if action == "启动" else ("gb28181", "onvif", "rtsp")

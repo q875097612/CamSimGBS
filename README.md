@@ -40,6 +40,7 @@ usb-camera-sim/
 │  ├─ build.ps1            打包 release/CamSimGBS-<版本>
 │  ├─ make_icon.py         由 SVG 生成 icon.ico 与侧栏 logo
 │  ├─ make_nav_icons.py    由菜单 SVG 生成两色多尺寸图标
+│  ├─ make_ui_icons.py     由界面 SVG 生成图标与加载动画
 │  ├─ start-shell.ps1      启动桌面外壳（无黑框）
 │  ├─ start-shell.vbs      双击启动桌面外壳
 │  ├─ start-all.ps1        命令行一键启动
