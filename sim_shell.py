@@ -375,6 +375,23 @@ def fmt_bytes(value):
     return f"{value:.0f} B"
 
 
+def load_brand_logo(target):
+    """按目标尺寸挑最接近的 logo PNG。"""
+    best = None
+    for size in (20, 24, 28, 32, 40, 64):
+        path = os.path.join(ASSETS_DIR, f"logo-{size}.png")
+        if not os.path.exists(path):
+            continue
+        if best is None or abs(size - target) < abs(best[0] - target):
+            best = (size, path)
+    if best is None:
+        return None
+    try:
+        return tk.PhotoImage(file=best[1])
+    except tk.TclError:
+        return None
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -481,16 +498,24 @@ class App:
         brow.pack(anchor="w")
 
         size = S(20)
-        k = size / 22.0
-        icon = tk.Canvas(brow, width=size, height=size, bg=SIDEBAR,
-                         highlightthickness=0, bd=0)
-        icon.pack(side="left")
-        line = max(1, S(1.6))
-        icon.create_rectangle(1 * k, 6 * k, 14 * k, 17 * k, outline=TEXT, width=line)
-        icon.create_polygon(14 * k, 9 * k, 20 * k, 5 * k, 20 * k, 18 * k,
-                            14 * k, 14 * k, outline=TEXT, width=line, fill="")
-        icon.create_oval(4 * k, 9 * k, 8 * k, 13 * k, outline=TEXT,
-                         width=max(1, S(1.2)))
+        logo = load_brand_logo(size)
+        if logo is not None:
+            self.brand_logo = logo
+            mark = tk.Label(brow, image=logo, bg=SIDEBAR, bd=0,
+                            highlightthickness=0)
+            mark.pack(side="left")
+        else:
+            k = size / 22.0
+            icon = tk.Canvas(brow, width=size, height=size, bg=SIDEBAR,
+                             highlightthickness=0, bd=0)
+            icon.pack(side="left")
+            line = max(1, S(1.6))
+            icon.create_rectangle(1 * k, 6 * k, 14 * k, 17 * k,
+                                  outline=TEXT, width=line)
+            icon.create_polygon(14 * k, 9 * k, 20 * k, 5 * k, 20 * k, 18 * k,
+                                14 * k, 14 * k, outline=TEXT, width=line, fill="")
+            icon.create_oval(4 * k, 9 * k, 8 * k, 13 * k, outline=TEXT,
+                             width=max(1, S(1.2)))
 
         tk.Label(brow, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
                  font=(FONT, 10, "bold"), anchor="w").pack(

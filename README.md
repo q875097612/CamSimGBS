@@ -20,7 +20,10 @@ USB Camera ── ffmpeg ──→ MediaMTX
 usb-camera-sim/
 ├─ sim_shell.py            桌面客户端（概览/预览/云台/链路/接入/配置/日志）
 ├─ core.py                 服务管理核心（启停、状态、流量汇总）
+├─ paths.py                路径解析（源码运行与打包后共用）
 ├─ ui_tray.py              Windows 托盘图标与右键菜单
+├─ CamSimGBS.spec          PyInstaller 打包配置
+├─ assets/                 应用图标与侧栏 logo
 ├─ bin/
 │  ├─ mediamtx/            MediaMTX v1.21.4（RTSP 服务）
 │  └─ easygbd/             EasyGBD 官方包（备用方案，未启用）
@@ -34,6 +37,8 @@ usb-camera-sim/
 │  └─ ptz.py               国标 PTZCmd 解析与云台状态机
 ├─ runtime/                运行期状态（云台位置、预置位、流量，自动生成）
 ├─ scripts/
+│  ├─ build.ps1            打包 release/CamSimGBS-<版本>
+│  ├─ make_icon.py         由 SVG 生成 icon.ico 与侧栏 logo
 │  ├─ start-shell.ps1      启动桌面外壳（无黑框）
 │  ├─ start-shell.vbs      双击启动桌面外壳
 │  ├─ start-all.ps1        命令行一键启动
@@ -45,7 +50,8 @@ usb-camera-sim/
 │  └─ click_xy.ps1         鼠标点击辅助
 ├─ tests/
 │  ├─ mock_platform.py     本地假 GB28181 平台（闭环自测）
-│  └─ test_ptz.py          云台与流量回归自测
+│  ├─ test_ptz.py          云台与流量回归自测
+│  └─ test_playback.py     回放与 DeviceControl 端到端自测
 └─ logs/                   运行日志
 ```
 
@@ -246,6 +252,7 @@ release\CamSimGBS-0.1.0\
 - 安装 PyInstaller：`python -m pip install pyinstaller`
 - 准备好 `bin\mediamtx\mediamtx.exe`
 - `ffmpeg` 优先用 `bin\ffmpeg\ffmpeg.exe`，没有则从 PATH 复制一份
+- 图标已生成在 `assets/`；改图标后先运行 `python scripts\make_icon.py`
 
 版本号只有一个来源：`sim_shell.py` 的 `APP_VERSION`，exe 文件属性与侧栏显示都取自它。
 

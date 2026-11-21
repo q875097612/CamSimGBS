@@ -13,7 +13,7 @@ a = Analysis(
     pathex=[HERE],
     binaries=[],
     datas=[
-        (os.path.join(HERE, "assets", "icon.ico"), "assets"),
+        (os.path.join(HERE, "assets"), "assets"),
         (os.path.join(HERE, "config", "mediamtx.yml"), "config"),
         (os.path.join(HERE, "config", "onvif.json"), "config"),
         (os.path.join(HERE, "config", "gb28181.json"), "config"),
