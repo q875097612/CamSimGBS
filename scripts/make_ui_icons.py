@@ -368,16 +368,27 @@ def tint(mask, color):
     return layer
 
 
-def render_spinner():
-    layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    for d, hex_color in SPINNER:
-        rgb = tuple(int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
-        mask = render_mask([d])
-        layer.paste(rgb + (255,), (0, 0), mask)
-    inner = layer.resize((int(BASE * 0.86), int(BASE * 0.86)), Image.LANCZOS)
-    canvas = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    canvas.paste(inner, ((N - inner.width) // 2, (N - inner.height) // 2), inner)
-    return canvas
+def render_spinner(size, color, ss=4):
+    """代码绘制的旋转弧线：12 帧，尾部渐隐。
+
+    不用素材，按尺寸直接画，小尺寸下也清晰。
+    """
+    n = size * ss
+    width = max(1, int(round(n * 0.12)))
+    box = (width // 2, width // 2, n - width // 2, n - width // 2)
+    frames = []
+    for frame in range(12):
+        canvas = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+        for i in range(12):
+            alpha = int(25 + 230 * (i / 11))
+            layer = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+            start = (frame * 30 + i * 30) % 360
+            ImageDraw.Draw(layer).arc(
+                box, start=start, end=start + 33,
+                fill=color + (alpha,), width=width)
+            canvas = Image.alpha_composite(canvas, layer)
+        frames.append(canvas.resize((size, size), Image.LANCZOS))
+    return frames
 
 
 def main():
@@ -418,17 +429,11 @@ def main():
                     OUT_DIR, f"{dst}-{color_name}-{size}.png"))
         print("ui ->", dst, "(mirror)")
 
-    # 加载动画 12 帧
-    spinner = render_spinner()
+    # 加载动画 12 帧，代码绘制
     for color_name, color in (("muted", COLORS["muted"]),
                               ("white", COLORS["white"])):
-        layer = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-        layer.paste(color, (0, 0), spinner.getchannel("A"))
         for size in (20, 24):
-            base = layer.resize((size, size), Image.LANCZOS)
-            for frame in range(12):
-                img = base.rotate(-frame * 30, resample=Image.BICUBIC,
-                                  expand=False)
+            for frame, img in enumerate(render_spinner(size, color[:3])):
                 img.save(os.path.join(
                     OUT_DIR, f"spinner-{color_name}-{size}-{frame}.png"))
     print("ui -> spinner frames")
