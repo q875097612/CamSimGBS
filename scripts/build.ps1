@@ -47,8 +47,21 @@ if (Test-Path $release) {
     Step "覆盖旧版本"
     Get-Process CamSimGBS -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-Process mediamtx -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 800
-    Remove-Item -Recurse -Force $release
+    Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like "*8554*" -or $_.CommandLine -like "*CamSimGBS*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 1000
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            Remove-Item -Recurse -Force $release -ErrorAction Stop
+            break
+        } catch {
+            if ($i -eq 5) {
+                throw "无法删除 $release，请先关闭正在运行的 CamSimGBS"
+            }
+            Start-Sleep -Milliseconds 600
+        }
+    }
 }
 
 # ---------------------------------------------------------------- 环境检查

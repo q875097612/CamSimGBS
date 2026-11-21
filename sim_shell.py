@@ -510,7 +510,7 @@ class App:
 
     def _build_sidebar(self):
         brand = tk.Frame(self.sidebar, bg=SIDEBAR)
-        brand.pack(fill="x", padx=(S(14), S(6)), pady=(S(18), S(22)))
+        brand.pack(fill="x", padx=(S(22), S(4)), pady=(S(18), S(22)))
         brow = tk.Frame(brand, bg=SIDEBAR)
         brow.pack(anchor="w")
 
@@ -565,11 +565,11 @@ class App:
             if dark is not None:
                 icon = tk.Label(item, image=dark, bg=SIDEBAR, bd=0,
                                 highlightthickness=0)
-                icon.pack(side="left", padx=(S(11), S(9)))
+                icon.pack(side="left", padx=(S(19), S(9)))
             else:
                 icon = tk.Canvas(item, width=icon_size, height=icon_size,
                                  bg=SIDEBAR, highlightthickness=0, bd=0)
-                icon.pack(side="left", padx=(S(11), S(9)))
+                icon.pack(side="left", padx=(S(19), S(9)))
                 draw_nav_icon(icon, name, TEXT, icon_size)
             lbl = tk.Label(item, text=label, bg=SIDEBAR, fg=TEXT, anchor="w",
                            font=(FONT, 10), pady=S(8), cursor="hand2")
