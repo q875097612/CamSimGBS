@@ -231,8 +231,11 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | `media.rtp_payload_size` | RTP 负载大小，默认 1200（适配 VPN/隧道 MTU） |
 | `device.position_capability` | 移动位置能力，`1` 表示支持，平台设备详情显示 positionCapability=1 |
 | `device.longitude/latitude` | 上报的经纬度 |
+| `device.position_interval` | 移动位置推送间隔秒数，默认 5 |
 
 设备支持 `PresetQuery` 预置位查询：有预置位返回完整列表，没有则返回 `SumNum=0` 的空 `PresetList`，不会让平台等到超时。
+
+设备接受 `SUBSCRIBE` 移动位置订阅，按 `position_interval` 周期发送 `NOTIFY`（`CmdType=MobilePosition`），经纬度随云台位置产生细微变化，便于平台验证订阅链路。
 
 ### 摄像头 / 麦克风名称
 

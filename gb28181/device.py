@@ -84,6 +84,7 @@ HEARTBEAT = int(DEV.get("heartbeat", 60))
 POSITION_CAPABILITY = 1 if int(DEV.get("position_capability", 1)) else 0
 LONGITUDE = DEV.get("longitude", 116.397128)
 LATITUDE = DEV.get("latitude", 39.916527)
+POSITION_INTERVAL = max(1, int(DEV.get("position_interval", 5)))
 
 CH = CFG["channel"]
 CHANNEL_ID = CH["id"]
@@ -310,7 +311,8 @@ def send_keepalive():
     log("[SIP] Keepalive")
 
 
-def build_response(req, code: int, reason: str, body: str = "", content_type: str = None) -> bytes:
+def build_response(req, code: int, reason: str, body: str = "",
+                   content_type: str = None, extra_headers=None) -> bytes:
     h = req["headers"]
     lines = [f"SIP/2.0 {code} {reason}"]
     if "via" in h:
@@ -327,6 +329,8 @@ def build_response(req, code: int, reason: str, body: str = "", content_type: st
         lines.append(f"CSeq: {h['cseq']}")
     lines.append(f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>")
     lines.append(f"User-Agent: {UA}")
+    for item in (extra_headers or []):
+        lines.append(item)
     if body:
         payload = body.encode("utf-8")
         if content_type:
@@ -338,8 +342,10 @@ def build_response(req, code: int, reason: str, body: str = "", content_type: st
     return "\r\n".join(lines).encode("utf-8")
 
 
-def reply(addr, req, code=200, reason="OK", body="", content_type=None):
-    send_sip(build_response(req, code, reason, body, content_type), addr)
+def reply(addr, req, code=200, reason="OK", body="", content_type=None,
+          extra_headers=None):
+    send_sip(build_response(req, code, reason, body, content_type,
+                            extra_headers), addr)
 
 
 # --------------------------------------------------------------------------
@@ -752,6 +758,94 @@ def stop_stream():
 
 
 # --------------------------------------------------------------------------
+# 移动位置订阅（MobilePosition）
+# --------------------------------------------------------------------------
+
+MOBILE_SUB = {"addr": None, "until": 0.0, "to": "", "call_id": "",
+              "event": "presence", "cseq": 1}
+MOBILE_SUB_LOCK = threading.Lock()
+
+
+def _parse_expires(value, default=3600):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def mobile_subscribe(addr, headers):
+    """处理 SUBSCRIBE：记录订阅方，后续周期推送 MobilePosition。"""
+    expires = _parse_expires(headers.get("expires"), 3600)
+    event = headers.get("event", "presence")
+    if expires <= 0:
+        with MOBILE_SUB_LOCK:
+            MOBILE_SUB["addr"] = None
+        log("[SIP] 取消移动位置订阅")
+        return
+    with MOBILE_SUB_LOCK:
+        MOBILE_SUB.update({
+            "addr": addr,
+            "until": time.time() + expires,
+            "to": (headers.get("from")
+                   or f"<sip:{SERVER_ID}@{SERVER_IP}:{SERVER_PORT}>"),
+            "call_id": headers.get("call-id") or uuid.uuid4().hex,
+            "event": event,
+            "cseq": 1,
+        })
+    log(f"[SIP] 已订阅移动位置：{expires}s，Event={event}")
+
+
+def send_mobile_position():
+    with MOBILE_SUB_LOCK:
+        addr = MOBILE_SUB["addr"]
+        if not addr:
+            return
+        if time.time() > MOBILE_SUB["until"]:
+            MOBILE_SUB["addr"] = None
+            log("[SIP] 移动位置订阅到期")
+            return
+        MOBILE_SUB["cseq"] += 1
+        cseq = MOBILE_SUB["cseq"]
+        to_hdr = MOBILE_SUB["to"]
+        call_id = MOBILE_SUB["call_id"]
+        event = MOBILE_SUB["event"]
+        remain = max(0, int(MOBILE_SUB["until"] - time.time()))
+
+    state = PTZ.snapshot()
+    longitude = float(LONGITUDE) + state.get("pan", 0.0) * 0.0002
+    latitude = float(LATITUDE) + state.get("tilt", 0.0) * 0.0002
+    sn = SN[0]
+    SN[0] += 1
+    body = (
+        XML_HEAD
+        + f"<Notify><CmdType>MobilePosition</CmdType><SN>{sn}</SN>"
+        f"<DeviceID>{DEVICE_ID}</DeviceID>"
+        f"<Time>{time.strftime('%Y-%m-%dT%H:%M:%S')}</Time>"
+        f"<Longitude>{longitude:.6f}</Longitude>"
+        f"<Latitude>{latitude:.6f}</Latitude>"
+        "<Speed>0.00</Speed><Direction>0.00</Direction></Notify>"
+    )
+    payload = body.encode("gb18030", "ignore")
+    lines = [
+        f"NOTIFY sip:{SERVER_IP}:{SERVER_PORT} SIP/2.0",
+        f"Via: SIP/2.0/UDP {LOCAL_IP}:{LOCAL_PORT};rport;branch=z9hG4bK{uuid.uuid4().hex[:12]}",
+        f"From: <sip:{DEVICE_ID}@{DOMAIN}>;tag={TAG}",
+        f"To: {to_hdr}",
+        f"Call-ID: {call_id}",
+        f"CSeq: {cseq} NOTIFY",
+        f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>",
+        "Max-Forwards: 70",
+        f"Event: {event}",
+        f"Subscription-State: active;expires={remain}",
+        f"User-Agent: {UA}",
+        "Content-Type: Application/MANSCDP+xml",
+        f"Content-Length: {len(payload)}",
+        "", "",
+    ]
+    send_sip("\r\n".join(lines).encode("utf-8") + payload, addr)
+
+
+# --------------------------------------------------------------------------
 # SIP 请求处理
 # --------------------------------------------------------------------------
 
@@ -843,7 +937,12 @@ def handle_request(msg, addr):
         reply(addr, msg)
 
     elif method == "SUBSCRIBE":
-        reply(addr, msg)
+        expires = _parse_expires(h.get("expires"), 3600)
+        mobile_subscribe(addr, h)
+        reply(addr, msg, extra_headers=[
+            f"Event: {h.get('event', 'presence')}",
+            f"Expires: {expires}",
+        ])
 
     else:
         log(f"[SIP] 未处理请求 {method}")
@@ -1010,6 +1109,7 @@ def main():
 
     last_keepalive = 0.0
     last_register = time.time()
+    last_position = 0.0
     while True:
         try:
             data, addr = sock.recvfrom(65535)
@@ -1041,6 +1141,9 @@ def main():
         if now - last_register >= REGISTER_EXPIRE - 60:
             send_register()
             last_register = now
+        if now - last_position >= POSITION_INTERVAL:
+            send_mobile_position()
+            last_position = now
 
 
 if __name__ == "__main__":
