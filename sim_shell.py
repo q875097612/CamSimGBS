@@ -522,6 +522,13 @@ ONVIF_FIELDS = [
 ]
 
 
+# 修改这些键需要重启 RTSP（采集/编码/认证）
+RTSP_KEYS = (
+    "rtsp_url", "width", "height", "fps", "bitrate", "codec",
+    "sub_stream", "rtsp_auth", "camera", "microphone",
+)
+
+
 def log(msg):
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -1892,11 +1899,81 @@ class App:
         self.forms[which] = vars_
         self.cfg_hint.config(text=f"已加载 {which}.json")
 
+    def _affected_services(self, which, old, new):
+        """判断保存后哪些服务需要重启。"""
+        if (old or {}) == (new or {}):
+            return []
+        if which == "gb28181":
+            return ["gb28181"]
+        services = ["onvif"]
+        if any((old or {}).get(key) != (new or {}).get(key)
+               for key in RTSP_KEYS):
+            services.append("rtsp")
+        # RTSP 账号同时被国标拉流使用，变了要一起重启
+        if (old or {}).get("rtsp_auth") != (new or {}).get("rtsp_auth"):
+            services.append("gb28181")
+        return services
+
+    def _after_save(self, which, old, new):
+        self.btn_save.stop_loading()
+        services = self._affected_services(which, old, new)
+        if not services:
+            self.cfg_hint.config(text="已保存，配置没有变化。", fg=OK)
+            return
+        status = self.status or {}
+        running = {key for key, item in (status.get("services") or {}).items()
+                   if item.get("running")}
+        targets = [item for item in services if item in running]
+        if not targets:
+            self.cfg_hint.config(text="已保存，服务启动后生效。", fg=OK)
+            return
+        names = "、".join(SERVICE_META[item][0] for item in targets)
+        self.cfg_hint.config(text=f"已保存，{names} 需要重启后生效。", fg=OK)
+        if messagebox.askyesno(
+                "CamSimGBS",
+                f"配置已保存。\n\n是否立即重启 {names} 让配置生效？\n"
+                "重启期间对应服务会短暂中断。",
+                parent=self.root):
+            self._restart_services(targets)
+
+    def _restart_services(self, services):
+        names = "、".join(SERVICE_META[item][0] for item in services)
+        self.btn_save.set_loading("重启中", "white")
+        self.cfg_hint.config(text=f"正在重启 {names}…", fg=MUTED)
+
+        def work():
+            errors = []
+            for name in services:
+                try:
+                    core.restart_service(name)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{name}: {exc}")
+            time.sleep(1)
+            core.invalidate_status()
+            try:
+                self.status = core.status(force=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+            def done():
+                self.btn_save.stop_loading()
+                if errors:
+                    self.cfg_hint.config(
+                        text="部分服务重启失败：" + "；".join(errors), fg=BAD)
+                else:
+                    self.cfg_hint.config(
+                        text=f"{names} 已重启，配置已生效。", fg=OK)
+
+            self.root.after(0, done)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def save_config(self):
         which = getattr(self, "current_cfg", None)
         if not which or which not in self.forms:
             return
-        data = json.loads(json.dumps(self.form_data.get(which) or {}))
+        old = self.form_data.get(which) or {}
+        data = json.loads(json.dumps(old))
         for path, (var, kind) in self.forms[which].items():
             raw = var.get().strip()
             if kind == "int":
@@ -1919,13 +1996,12 @@ class App:
                 core.save_json(f"{which}.json", data)
                 core.invalidate_status()
                 self._cfg_cache_at = 0.0
-                self.root.after(0, lambda: self.cfg_hint.config(
-                    text="已保存。重启对应服务后生效。", fg=OK))
+                self.root.after(0, lambda: self._after_save(which, old, data))
             except Exception as exc:  # noqa: BLE001
-                self.root.after(0, lambda e=exc: self.cfg_hint.config(
-                    text=f"保存失败：{e}", fg=BAD))
-            finally:
-                self.root.after(0, lambda: self.btn_save.stop_loading())
+                def failed(err=exc):
+                    self.btn_save.stop_loading()
+                    self.cfg_hint.config(text=f"保存失败：{err}", fg=BAD)
+                self.root.after(0, failed)
 
         threading.Thread(target=work, daemon=True).start()
 

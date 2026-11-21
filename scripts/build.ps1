@@ -40,11 +40,21 @@ $release = Join-Path $root "release\CamSimGBS-$Version"
 Write-Host "  版本    : $Version"
 Write-Host "  目录    : $release"
 
+$backupConfig = Join-Path $root "build\config-backup-$Version"
 if (Test-Path $release) {
     if (-not $Force) {
         throw "release\CamSimGBS-$Version 已存在。为保护调试版本，请换版本号，或加 -Force 明确覆盖"
     }
     Step "覆盖旧版本"
+    # 保留用户改过的配置，重建后再放回去
+    $oldConfig = Join-Path $release "config"
+    if (Test-Path $oldConfig) {
+        if (Test-Path $backupConfig) {
+            Remove-Item -Recurse -Force $backupConfig
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path $backupConfig) | Out-Null
+        Copy-Item $oldConfig $backupConfig -Recurse -Force
+    }
     Get-Process CamSimGBS -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-Process mediamtx -ErrorAction SilentlyContinue | Stop-Process -Force
     Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue |
@@ -164,7 +174,13 @@ Copy-Item $ffmpeg (Join-Path $release "bin\ffmpeg") -Force
 
 $releaseConfig = Join-Path $release "config"
 New-Item -ItemType Directory -Force -Path $releaseConfig | Out-Null
-Copy-Item (Join-Path $root "config\*.json") $releaseConfig -Force
+if (Test-Path $backupConfig) {
+    Copy-Item (Join-Path $backupConfig "*") $releaseConfig -Recurse -Force
+    Remove-Item -Recurse -Force $backupConfig
+    Write-Host "  已保留原有配置"
+} else {
+    Copy-Item (Join-Path $root "config\*.json") $releaseConfig -Force
+}
 Copy-Item (Join-Path $root "config\mediamtx.yml") $releaseConfig -Force
 
 New-Item -ItemType Directory -Force -Path (Join-Path $release "logs") | Out-Null
