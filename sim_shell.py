@@ -392,6 +392,23 @@ def load_brand_logo(target):
         return None
 
 
+def load_nav_icon(name, color, target):
+    """按目标尺寸挑最接近的菜单图标 PNG。"""
+    best = None
+    for size in (20, 24):
+        path = os.path.join(ASSETS_DIR, "nav", f"{name}-{color}-{size}.png")
+        if not os.path.exists(path):
+            continue
+        if best is None or abs(size - target) < abs(best[0] - target):
+            best = (size, path)
+    if best is None:
+        return None
+    try:
+        return tk.PhotoImage(file=best[1])
+    except tk.TclError:
+        return None
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -542,19 +559,28 @@ class App:
             item.pack(fill="x")
             bar = tk.Frame(item, width=S(3), bg=SIDEBAR)
             bar.pack(side="left", fill="y")
-            icon = tk.Canvas(item, width=S(16), height=S(16), bg=SIDEBAR,
-                             highlightthickness=0, bd=0)
-            icon.pack(side="left", padx=(S(11), S(9)))
+            icon_size = S(16)
+            dark = load_nav_icon(name, "dark", icon_size)
+            accent = load_nav_icon(name, "accent", icon_size)
+            if dark is not None:
+                icon = tk.Label(item, image=dark, bg=SIDEBAR, bd=0,
+                                highlightthickness=0)
+                icon.pack(side="left", padx=(S(11), S(9)))
+            else:
+                icon = tk.Canvas(item, width=icon_size, height=icon_size,
+                                 bg=SIDEBAR, highlightthickness=0, bd=0)
+                icon.pack(side="left", padx=(S(11), S(9)))
+                draw_nav_icon(icon, name, TEXT, icon_size)
             lbl = tk.Label(item, text=label, bg=SIDEBAR, fg=TEXT, anchor="w",
                            font=(FONT, 10), pady=S(8), cursor="hand2")
             lbl.pack(side="left", fill="x", expand=True)
-            draw_nav_icon(icon, name, TEXT, S(16))
             for widget in (item, icon, lbl):
                 widget.bind("<Button-1>", lambda e, n=name: self.show_page(n))
                 widget.bind("<Enter>", lambda e, n=name: self._nav_hover(n, True))
                 widget.bind("<Leave>", lambda e, n=name: self._nav_hover(n, False))
-            self.nav[name] = {"frame": item, "bar": bar,
-                              "label": lbl, "icon": icon}
+            self.nav[name] = {"frame": item, "bar": bar, "label": lbl,
+                              "icon": icon, "image": dark,
+                              "icons": {"dark": dark, "accent": accent or dark}}
 
         footer = tk.Frame(self.sidebar, bg=SIDEBAR)
         footer.pack(side="bottom", fill="x", padx=S(16), pady=S(14))
@@ -570,19 +596,20 @@ class App:
             return
         bg = SIDEBAR_HOVER if on else SIDEBAR
         item = self.nav[name]
-        for key in ("frame", "label", "icon"):
-            item[key].config(bg=bg)
-        draw_nav_icon(item["icon"], name, TEXT, S(16))
+        item["frame"].config(bg=bg)
+        item["label"].config(bg=bg)
+        item["icon"].config(bg=bg)
 
     def _nav_active(self, name):
         for key, item in self.nav.items():
             active = key == name
             bg = SIDEBAR_ACTIVE if active else SIDEBAR
-            for part in ("frame", "label", "icon"):
-                item[part].config(bg=bg)
-            item["label"].config(fg=ACCENT if active else TEXT,
+            item["frame"].config(bg=bg)
+            item["label"].config(bg=bg, fg=ACCENT if active else TEXT,
                                  font=(FONT, 10, "bold" if active else "normal"))
-            draw_nav_icon(item["icon"], key, ACCENT if active else TEXT, S(16))
+            item["icon"].config(
+                bg=bg,
+                image=item["icons"]["accent" if active else "dark"])
             item["bar"].config(bg=ACCENT if active else bg)
 
     def _build_pages(self):
