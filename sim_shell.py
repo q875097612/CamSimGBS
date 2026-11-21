@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.parse
 import urllib.request
 from tkinter import messagebox
 
@@ -366,6 +367,9 @@ GB_FIELDS = [
     ("协议版本", "media.protocol_version", "choice", ["2016", "2022"]),
     ("RTP 负载", "media.payload_type", "int"),
     ("RTSP 源", "media.rtsp_url", "text"),
+    ("位置能力", "device.position_capability", "bool"),
+    ("经度", "device.longitude", "text"),
+    ("纬度", "device.latitude", "text"),
 ]
 
 ONVIF_FIELDS = [
@@ -380,8 +384,22 @@ ONVIF_FIELDS = [
     ("高度", "height", "int"),
     ("帧率", "fps", "int"),
     ("码率 kbps", "bitrate", "int"),
+    ("编码", "codec", "choice", ["h264", "h265"]),
     ("摄像头", "camera", "text"),
     ("麦克风", "microphone", "text"),
+    ("音频", "audio.enabled", "bool"),
+    ("认证开关", "auth.enabled", "bool"),
+    ("认证账号", "auth.username", "text"),
+    ("认证密码", "auth.password", "text"),
+    ("强制认证", "auth.require", "bool"),
+    ("子码流", "sub_stream.enabled", "bool"),
+    ("子码流宽", "sub_stream.width", "int"),
+    ("子码流高", "sub_stream.height", "int"),
+    ("子码流帧率", "sub_stream.fps", "int"),
+    ("子码流码率", "sub_stream.bitrate", "int"),
+    ("RTSP 认证", "rtsp_auth.enabled", "bool"),
+    ("RTSP 账号", "rtsp_auth.username", "text"),
+    ("RTSP 密码", "rtsp_auth.password", "text"),
 ]
 
 
@@ -1547,28 +1565,32 @@ class App:
         self.access_vars = {}
         rows = [
             ("rtsp", "RTSP", "rtsp://{ip}:8554/live"),
+            ("sub", "副码流", "rtsp://{ip}:8554/live_sub"),
             ("onvif", "ONVIF", "http://{ip}:8000/onvif/device_service"),
+            ("events", "事件", "http://{ip}:8000/onvif/events_service"),
             ("snapshot", "快照", "http://{ip}:8000/snapshot.jpg"),
+            ("user", "ONVIF 账号", ""),
+            ("pass", "ONVIF 密码", ""),
         ]
         for idx, (key, label, tmpl) in enumerate(rows):
             if idx:
                 tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
             row = tk.Frame(card, bg=CARD)
             row.pack(fill="x", padx=S(16), pady=S(9))
-            tk.Label(row, text=label, bg=CARD, fg=MUTED, width=8, anchor="w",
-                     font=(FONT, 9)).pack(side="left")
+            tk.Label(row, text=label, bg=CARD, fg=MUTED, width=12, anchor="w",
+                     font=(FONT, 9)).pack(side="left", padx=(0, S(6)))
             var = tk.StringVar()
             entry = tk.Entry(row, textvariable=var, relief="flat", bd=0,
                              bg="#f7f8fa", fg=TEXT, font=(MONO, 9),
                              highlightthickness=1, highlightbackground=LINE,
                              readonlybackground="#f7f8fa")
-            entry.insert(0, tmpl.format(ip="-"))
+            entry.insert(0, self._access_value(key, "-"))
             entry.config(state="readonly")
             entry.pack(side="left", fill="x", expand=True, ipady=S(4))
             self._button(row, "复制", lambda v=var: self.copy(v.get()),
                          padx=10, pady=3, icon="copy").pack(
                 side="left", padx=(S(8), S(0)))
-            self.access_vars[key] = (var, entry, tmpl)
+            self.access_vars[key] = (var, entry)
 
         gb = self._card(p, pady=(16, 0))
         head = tk.Frame(gb, bg=CARD)
@@ -1597,10 +1619,42 @@ class App:
         self._button(p, "复制国标接入参数", self.copy_gb, primary=True,
                      icon="copy").pack(anchor="w", pady=(S(12), S(0)))
 
-        tip = tk.Label(p, text="提示：ONVIF 用户名密码可不填；国标密码以配置页为准。",
-                       bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
+        tip = tk.Label(
+            p,
+            text="提示：ONVIF 默认账号见上，错误凭据会被拒绝；"
+                 "RTSP 认证与国标密码在配置页开启。",
+            bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
         tip.pack(fill="x", pady=(S(10), S(0)))
         return page
+
+    def _access_value(self, key, ip):
+        """接入页各项的展示值，随配置变化。"""
+        cfg = getattr(self, "_onvif_cfg_cache", None)
+        if cfg is None:
+            try:
+                cfg = core.onvif_config()
+            except Exception:  # noqa: BLE001
+                cfg = {}
+        ra = cfg.get("rtsp_auth") or {}
+        prefix = ""
+        if ra.get("enabled") and ra.get("username"):
+            prefix = (f"{urllib.parse.quote(str(ra['username']), safe='')}:"
+                      f"{urllib.parse.quote(str(ra.get('password', '')), safe='')}@")
+        if key == "rtsp":
+            return f"rtsp://{prefix}{ip}:8554/live"
+        if key == "sub":
+            return f"rtsp://{prefix}{ip}:8554/live_sub"
+        if key == "onvif":
+            return f"http://{ip}:8000/onvif/device_service"
+        if key == "events":
+            return f"http://{ip}:8000/onvif/events_service"
+        if key == "snapshot":
+            return f"http://{ip}:8000/snapshot.jpg"
+        if key == "user":
+            return str((cfg.get("auth") or {}).get("username", ""))
+        if key == "pass":
+            return str((cfg.get("auth") or {}).get("password", ""))
+        return ""
 
     def copy(self, text):
         self.root.clipboard_clear()
@@ -1697,9 +1751,12 @@ class App:
                      font=(FONT, 9)).pack(side="left")
             val = get_path(data, path)
 
-            if kind == "choice":
+            if kind in ("choice", "bool"):
+                options = ["true", "false"] if kind == "bool" else spec[3]
+                if kind == "bool":
+                    val = "true" if bool(val) else "false"
                 var = tk.StringVar(value=str(val))
-                ttk_box = tk.OptionMenu(row, var, *spec[3])
+                ttk_box = tk.OptionMenu(row, var, *options)
                 ttk_box.config(relief="flat", bd=0, bg="#ffffff", fg=TEXT,
                                activebackground="#eef1f4", highlightthickness=1,
                                highlightbackground="#d9dde2", highlightcolor=ACCENT,
@@ -1730,6 +1787,8 @@ class App:
                 except ValueError:
                     self.cfg_hint.config(text=f"{path} 需要整数")
                     return
+            elif kind == "bool":
+                value = raw == "true"
             else:
                 value = raw
             set_path(data, path, value)
@@ -1741,6 +1800,7 @@ class App:
             try:
                 core.save_json(f"{which}.json", data)
                 core.invalidate_status()
+                self._cfg_cache_at = 0.0
                 self.root.after(0, lambda: self.cfg_hint.config(
                     text="已保存。重启对应服务后生效。", fg=OK))
             except Exception as exc:  # noqa: BLE001
@@ -1895,8 +1955,14 @@ class App:
                                   state="disabled" if self.busy else "normal")
                 row["btn"].set_kind("danger" if on else "secondary")
 
-        for key, (var, entry, tmpl) in self.access_vars.items():
-            text = tmpl.format(ip=ip)
+        if time.time() - getattr(self, "_cfg_cache_at", 0.0) > 3:
+            self._cfg_cache_at = time.time()
+            try:
+                self._onvif_cfg_cache = core.onvif_config()
+            except Exception:  # noqa: BLE001
+                self._onvif_cfg_cache = {}
+        for key, (var, entry) in self.access_vars.items():
+            text = self._access_value(key, ip)
             if var.get() != text:
                 var.set(text)
         gb = services.get("gb28181") or {}

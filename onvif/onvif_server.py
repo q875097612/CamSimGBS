@@ -9,6 +9,9 @@ CamSimGBS - ONVIF Profile S 设备端
 
 零第三方依赖，Python 3.9+。
 """
+import base64
+import hashlib
+import hmac
 import inspect
 import json
 import os
@@ -18,6 +21,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +76,8 @@ BASE = f"http://{IP}:{HTTP_PORT}"
 DEVICE_SERVICE = f"{BASE}/onvif/device_service"
 MEDIA_SERVICE = f"{BASE}/onvif/media_service"
 PTZ_SERVICE = f"{BASE}/onvif/ptz_service"
+EVENTS_SERVICE = f"{BASE}/onvif/events_service"
+EVENTS_SUB_SERVICE = f"{BASE}/onvif/events_service/subscription"
 
 RTSP_CFG = CFG.get("rtsp_url", "auto")
 RTSP_URL = f"rtsp://{IP}:8554/live" if RTSP_CFG in ("auto", "", None) else RTSP_CFG
@@ -81,15 +87,66 @@ HEIGHT = int(CFG.get("height", 1080))
 FPS = int(CFG.get("fps", 30))
 BITRATE = int(CFG.get("bitrate", 3000))
 
+# 编码：h264 / h265，仅影响声明与 ffmpeg 出流
+CODEC = str(CFG.get("codec", "h264")).lower()
+if CODEC not in ("h264", "h265"):
+    CODEC = "h264"
+
+# 子码流：ONVIF 第二个 Profile，对应 MediaMTX 的 live_sub
+_SUB = CFG.get("sub_stream") or {}
+SUB_ENABLED = bool(_SUB.get("enabled", True))
+SUB_WIDTH = int(_SUB.get("width", 640))
+SUB_HEIGHT = int(_SUB.get("height", 360))
+SUB_FPS = int(_SUB.get("fps", 15))
+SUB_BITRATE = int(_SUB.get("bitrate", 800))
+
+# 音频：是否在 Profile 中声明 AAC 音轨
+_AUDIO = CFG.get("audio") or {}
+AUDIO_ENABLED = bool(_AUDIO.get("enabled", True))
+AUDIO_SAMPLE_RATE = int(_AUDIO.get("sample_rate", 44100))
+AUDIO_BITRATE = int(_AUDIO.get("bitrate", 64))
+
+# ONVIF 账号认证
+_AUTH = CFG.get("auth") or {}
+AUTH_ENABLED = bool(_AUTH.get("enabled", True))
+AUTH_USER = str(_AUTH.get("username", "admin"))
+AUTH_PASS = str(_AUTH.get("password", "admin123"))
+AUTH_REQUIRE = bool(_AUTH.get("require", False))
+
+# RTSP 取流认证（与 MediaMTX 配置保持一致）
+_RTSP_AUTH = CFG.get("rtsp_auth") or {}
+RTSP_AUTH_ENABLED = bool(_RTSP_AUTH.get("enabled", False))
+RTSP_AUTH_USER = str(_RTSP_AUTH.get("username", "admin"))
+RTSP_AUTH_PASS = str(_RTSP_AUTH.get("password", "admin123"))
+
+
+def _rtsp_url(path, host=None):
+    """拼接 RTSP 地址，按需带上取流账号。"""
+    userinfo = ""
+    if RTSP_AUTH_ENABLED:
+        userinfo = (f"{urllib.parse.quote(RTSP_AUTH_USER, safe='')}:"
+                    f"{urllib.parse.quote(RTSP_AUTH_PASS, safe='')}@")
+    return f"rtsp://{userinfo}{host or IP}:8554/{path}"
+
+
+if RTSP_CFG in ("auto", "", None):
+    RTSP_URL = _rtsp_url("live")
+SUB_RTSP_URL = _rtsp_url("live_sub")
+
 # 固定 UUID：同一台设备重启后保持不变，平台不会重复添加
 _serial = str(DEV.get("serial", "USB-CAM-0001"))
 DEVICE_UUID = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_OID, _serial))
 WS_UUID = DEVICE_UUID.replace("urn:uuid:", "")
 
 PROFILE_TOKEN = "Profile_Main"
+PROFILE_SUB_TOKEN = "Profile_Sub"
 VSC_TOKEN = "VideoSourceConfig_Main"
 VENC_TOKEN = "VideoEncoderConfig_Main"
+VENC_SUB_TOKEN = "VideoEncoderConfig_Sub"
 VSRC_TOKEN = "VideoSource_Main"
+ASRC_TOKEN = "AudioSource_Main"
+ASC_TOKEN = "AudioSourceConfig_Main"
+AENC_TOKEN = "AudioEncoderConfig_Main"
 PTZ_NODE_TOKEN = "PTZNode_Main"
 PTZ_CONFIG_TOKEN = "PTZConfig_Main"
 
@@ -170,6 +227,13 @@ def r_get_capabilities():
         "<tt:PTZ>"
         f"<tt:XAddr>{PTZ_SERVICE}</tt:XAddr>"
         "</tt:PTZ>"
+        "<tt:Events>"
+        f"<tt:XAddr>{EVENTS_SERVICE}</tt:XAddr>"
+        "<tt:WSSubscriptionPolicySupport>true</tt:WSSubscriptionPolicySupport>"
+        "<tt:WSPullPointSupport>true</tt:WSPullPointSupport>"
+        "<tt:WSPausableSubscriptionManagerInterfaceSupport>false"
+        "</tt:WSPausableSubscriptionManagerInterfaceSupport>"
+        "</tt:Events>"
         "</tds:Capabilities></tds:GetCapabilitiesResponse>"
     )
 
@@ -185,6 +249,9 @@ def r_get_services():
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace>"
         f"<tds:XAddr>{PTZ_SERVICE}</tds:XAddr>"
+        "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
+        "<tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>"
+        f"<tds:XAddr>{EVENTS_SERVICE}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "</tds:GetServicesResponse>"
     )
@@ -220,55 +287,113 @@ def r_get_video_source_configurations():
     return envelope(
         "<trt:GetVideoSourceConfigurationsResponse>"
         f'<trt:Configurations token="{VSC_TOKEN}">'
-        "<tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:Name>VideoSourceConfig</tt:Name>"
+        f"<tt:UseCount>{2 if SUB_ENABLED else 1}</tt:UseCount>"
         f"<tt:SourceToken>{VSRC_TOKEN}</tt:SourceToken>"
         f'<tt:Bounds x="0" y="0" width="{WIDTH}" height="{HEIGHT}"/>'
         "</trt:Configurations></trt:GetVideoSourceConfigurationsResponse>"
     )
 
 
-def r_get_video_encoder_configurations():
-    return envelope(
-        "<trt:GetVideoEncoderConfigurationsResponse>"
-        f'<trt:Configurations token="{VENC_TOKEN}">'
-        "<tt:Name>VideoEncoderConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
-        "<tt:Encoding>H264</tt:Encoding>"
-        f"<tt:Resolution><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:Resolution>"
+def _encoder_xml(token, name, width, height, fps, bitrate, codec=None):
+    codec = (codec or CODEC).upper()
+    if codec == "H265":
+        codec_xml = (
+            f"<tt:H265><tt:GovLength>{fps * 2}</tt:GovLength>"
+            "<tt:H265Profile>Main</tt:H265Profile></tt:H265>")
+        encoding = "H265"
+    else:
+        codec_xml = (
+            f"<tt:H264><tt:GovLength>{fps * 2}</tt:GovLength>"
+            "<tt:H264Profile>Main</tt:H264Profile></tt:H264>")
+        encoding = "H264"
+    return (
+        f'<trt:Configurations token="{token}">'
+        f"<tt:Name>{name}</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:Encoding>{encoding}</tt:Encoding>"
+        f"<tt:Resolution><tt:Width>{width}</tt:Width><tt:Height>{height}</tt:Height></tt:Resolution>"
         "<tt:Quality>4</tt:Quality>"
-        f"<tt:RateControl><tt:FrameRateLimit>{FPS}</tt:FrameRateLimit>"
+        f"<tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit>"
         "<tt:EncodingInterval>1</tt:EncodingInterval>"
-        f"<tt:BitrateLimit>{BITRATE}</tt:BitrateLimit></tt:RateControl>"
-        f"<tt:H264><tt:GovLength>{FPS * 2}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>"
+        f"<tt:BitrateLimit>{bitrate}</tt:BitrateLimit></tt:RateControl>"
+        f"{codec_xml}"
         "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
         "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
         "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
-        "</trt:Configurations></trt:GetVideoEncoderConfigurationsResponse>"
+        "</trt:Configurations>"
     )
 
 
-def r_get_profiles():
-    return envelope(
-        "<trt:GetProfilesResponse>"
-        f'<trt:Profiles token="{PROFILE_TOKEN}" fixed="true">'
-        "<tt:Name>MainStream</tt:Name>"
+def _audio_source_xml():
+    return (
+        f'<trt:AudioSources token="{ASRC_TOKEN}">'
+        f"<tt:Channels>2</tt:Channels>"
+        f"<tt:SampleRate>{AUDIO_SAMPLE_RATE}</tt:SampleRate>"
+        f"<tt:Bitrate>{AUDIO_BITRATE}</tt:Bitrate>"
+        "</trt:AudioSources>"
+    )
+
+
+def _audio_encoder_xml(token, name):
+    return (
+        f'<trt:Configurations token="{token}">'
+        f"<tt:Name>{name}</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:Encoding>AAC</tt:Encoding>"
+        f"<tt:Bitrate>{AUDIO_BITRATE}</tt:Bitrate>"
+        f"<tt:SampleRate>{AUDIO_SAMPLE_RATE}</tt:SampleRate>"
+        "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type>"
+        "<tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+        "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+        "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
+        "</trt:Configurations>"
+    )
+
+
+def r_get_video_encoder_configurations():
+    body = (
+        "<trt:GetVideoEncoderConfigurationsResponse>"
+        + _encoder_xml(VENC_TOKEN, "VideoEncoderConfig",
+                       WIDTH, HEIGHT, FPS, BITRATE)
+    )
+    if SUB_ENABLED:
+        body += _encoder_xml(VENC_SUB_TOKEN, "VideoEncoderConfig_Sub",
+                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
+    return envelope(body + "</trt:GetVideoEncoderConfigurationsResponse>")
+
+
+def _profile_xml(token, name, encoder_token, width, height, fps, bitrate):
+    xml = (
+        f'<trt:Profiles token="{token}" fixed="true">'
+        f"<tt:Name>{name}</tt:Name>"
         f'<tt:VideoSourceConfiguration token="{VSC_TOKEN}">'
         "<tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
         f"<tt:SourceToken>{VSRC_TOKEN}</tt:SourceToken>"
         f'<tt:Bounds x="0" y="0" width="{WIDTH}" height="{HEIGHT}"/>'
         "</tt:VideoSourceConfiguration>"
-        f'<tt:VideoEncoderConfiguration token="{VENC_TOKEN}">'
-        "<tt:Name>VideoEncoderConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
-        "<tt:Encoding>H264</tt:Encoding>"
-        f"<tt:Resolution><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:Resolution>"
-        "<tt:Quality>4</tt:Quality>"
-        f"<tt:RateControl><tt:FrameRateLimit>{FPS}</tt:FrameRateLimit>"
-        "<tt:EncodingInterval>1</tt:EncodingInterval>"
-        f"<tt:BitrateLimit>{BITRATE}</tt:BitrateLimit></tt:RateControl>"
-        f"<tt:H264><tt:GovLength>{FPS * 2}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>"
-        "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
-        "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
-        "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
-        "</tt:VideoEncoderConfiguration>"
+        + _encoder_xml(encoder_token, f"VideoEncoder_{name}",
+                       width, height, fps, bitrate).replace(
+            "<trt:Configurations ", "<tt:VideoEncoderConfiguration ", 1
+        ).replace("</trt:Configurations>", "</tt:VideoEncoderConfiguration>")
+    )
+    if AUDIO_ENABLED:
+        xml += (
+            f'<tt:AudioSourceConfiguration token="{ASC_TOKEN}">'
+            "<tt:Name>AudioSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+            f"<tt:SourceToken>{ASRC_TOKEN}</tt:SourceToken>"
+            "</tt:AudioSourceConfiguration>"
+            f'<tt:AudioEncoderConfiguration token="{AENC_TOKEN}">'
+            "<tt:Name>AudioEncoderConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+            "<tt:Encoding>AAC</tt:Encoding>"
+            f"<tt:Bitrate>{AUDIO_BITRATE}</tt:Bitrate>"
+            f"<tt:SampleRate>{AUDIO_SAMPLE_RATE}</tt:SampleRate>"
+            "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type>"
+            "<tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+            "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL>"
+            "<tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+            "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
+            "</tt:AudioEncoderConfiguration>"
+        )
+    return xml + (
         f'<tt:PTZConfiguration token="{PTZ_CONFIG_TOKEN}">'
         "<tt:Name>PTZConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
         f"<tt:NodeToken>{PTZ_NODE_TOKEN}</tt:NodeToken>"
@@ -284,14 +409,28 @@ def r_get_profiles():
         "</tt:DefaultPTZSpeed>"
         "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
         "</tt:PTZConfiguration>"
-        "</trt:Profiles></trt:GetProfilesResponse>"
+        "</trt:Profiles>"
     )
 
 
-def r_get_stream_uri():
+def r_get_profiles():
+    body = (
+        "<trt:GetProfilesResponse>"
+        + _profile_xml(PROFILE_TOKEN, "MainStream", VENC_TOKEN,
+                       WIDTH, HEIGHT, FPS, BITRATE)
+    )
+    if SUB_ENABLED:
+        body += _profile_xml(PROFILE_SUB_TOKEN, "SubStream", VENC_SUB_TOKEN,
+                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
+    return envelope(body + "</trt:GetProfilesResponse>")
+
+
+def r_get_stream_uri(body=""):
+    token = _text(body, "ProfileToken") or PROFILE_TOKEN
+    url = SUB_RTSP_URL if token == PROFILE_SUB_TOKEN else RTSP_URL
     return envelope(
         "<trt:GetStreamUriResponse><trt:MediaUri>"
-        f"<tt:Uri>{RTSP_URL}</tt:Uri>"
+        f"<tt:Uri>{url}</tt:Uri>"
         "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
         "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
         "<tt:Timeout>PT0S</tt:Timeout>"
@@ -299,7 +438,7 @@ def r_get_stream_uri():
     )
 
 
-def r_get_snapshot_uri():
+def r_get_snapshot_uri(body=""):
     return envelope(
         "<trt:GetSnapshotUriResponse><trt:MediaUri>"
         f"<tt:Uri>{BASE}/snapshot.jpg</tt:Uri>"
@@ -308,6 +447,34 @@ def r_get_snapshot_uri():
         "<tt:Timeout>PT0S</tt:Timeout>"
         "</trt:MediaUri></trt:GetSnapshotUriResponse>"
     )
+
+
+def r_get_audio_sources():
+    if not AUDIO_ENABLED:
+        return envelope("<trt:GetAudioSourcesResponse/>")
+    return envelope(
+        "<trt:GetAudioSourcesResponse>" + _audio_source_xml()
+        + "</trt:GetAudioSourcesResponse>")
+
+
+def r_get_audio_source_configurations():
+    if not AUDIO_ENABLED:
+        return envelope("<trt:GetAudioSourceConfigurationsResponse/>")
+    return envelope(
+        "<trt:GetAudioSourceConfigurationsResponse>"
+        f'<trt:Configurations token="{ASC_TOKEN}">'
+        "<tt:Name>AudioSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:SourceToken>{ASRC_TOKEN}</tt:SourceToken>"
+        "</trt:Configurations></trt:GetAudioSourceConfigurationsResponse>")
+
+
+def r_get_audio_encoder_configurations():
+    if not AUDIO_ENABLED:
+        return envelope("<trt:GetAudioEncoderConfigurationsResponse/>")
+    return envelope(
+        "<trt:GetAudioEncoderConfigurationsResponse>"
+        + _audio_encoder_xml(AENC_TOKEN, "AudioEncoderConfig")
+        + "</trt:GetAudioEncoderConfigurationsResponse>")
 
 
 # --------------------------------------------------------------------------
@@ -787,6 +954,133 @@ def r_ptz_send_auxiliary_command(body=""):
     )
 
 
+def _codec_options_xml(width, height, fps):
+    res = (f"<tt:ResolutionsAvailable><tt:Width>{width}</tt:Width>"
+           f"<tt:Height>{height}</tt:Height></tt:ResolutionsAvailable>")
+    rate = (f"<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>{fps}</tt:Max>"
+            "</tt:FrameRateRange>"
+            "<tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max>"
+            "</tt:EncodingIntervalRange>")
+    xml = ""
+    if CODEC == "h265":
+        xml += (f"<tt:H265>{res}{rate}"
+                "<tt:H265ProfilesSupported>Main</tt:H265ProfilesSupported>"
+                "</tt:H265>")
+    else:
+        xml += (f"<tt:H264>{res}{rate}"
+                "<tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported>"
+                "</tt:H264>")
+    return xml
+
+
+def r_get_video_encoder_configuration_options(body=""):
+    token = _text(body, "ConfigurationToken")
+    if token == VENC_SUB_TOKEN:
+        options = _codec_options_xml(SUB_WIDTH, SUB_HEIGHT, SUB_FPS)
+    else:
+        options = _codec_options_xml(WIDTH, HEIGHT, FPS)
+    return envelope(
+        "<trt:GetVideoEncoderConfigurationOptionsResponse>"
+        f"<trt:Options>"
+        "<tt:QualityRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>"
+        f"{options}"
+        "</trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>")
+
+
+def r_get_video_encoder_configuration(body=""):
+    token = _text(body, "ConfigurationToken")
+    if token == VENC_SUB_TOKEN:
+        inner = _encoder_xml(VENC_SUB_TOKEN, "VideoEncoderConfig_Sub",
+                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
+    else:
+        inner = _encoder_xml(VENC_TOKEN, "VideoEncoderConfig",
+                             WIDTH, HEIGHT, FPS, BITRATE)
+    inner = inner.replace("<trt:Configurations ", "<trt:Configuration ", 1)
+    inner = inner.replace("</trt:Configurations>", "</trt:Configuration>")
+    return envelope(
+        "<trt:GetVideoEncoderConfigurationResponse>"
+        f"{inner}</trt:GetVideoEncoderConfigurationResponse>")
+
+
+# --------------------------------------------------------------------------
+# 事件服务（最小可订阅实现）
+# --------------------------------------------------------------------------
+
+EVENTS_NS = ('xmlns:tev="http://www.onvif.org/ver10/events/wsdl" '
+             'xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" '
+             'xmlns:wsa="http://www.w3.org/2005/08/addressing"')
+
+
+def _event_time(seconds=60):
+    now = datetime.now(timezone.utc)
+    end = datetime.fromtimestamp(now.timestamp() + seconds, timezone.utc)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return now.strftime(fmt), end.strftime(fmt)
+
+
+def r_events_get_service_capabilities(body=""):
+    return envelope(
+        f"<tev:GetServiceCapabilitiesResponse {EVENTS_NS}>"
+        '<tev:Capabilities WSSubscriptionPolicySupport="true" '
+        'WSPullPointSupport="true" WSPausableSubscriptionManagerInterfaceSupport="false" '
+        'MaxNotificationProducers="4" MaxPullPoints="4" '
+        'PersistentNotificationStorage="false"/>'
+        "</tev:GetServiceCapabilitiesResponse>")
+
+
+def r_events_get_event_properties(body=""):
+    return envelope(
+        f"<tev:GetEventPropertiesResponse {EVENTS_NS}>"
+        "<tev:TopicNamespaceLocation>"
+        "http://www.onvif.org/onvif/ver10/topics/topicns.xml"
+        "</tev:TopicNamespaceLocation>"
+        "<wsnt:TopicExpressionDialect>"
+        "http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet"
+        "</wsnt:TopicExpressionDialect>"
+        "<tev:MessageDescription IsProperty=\"false\">"
+        "<tt:Source><tt:SimpleItemDescription Name=\"Source\" "
+        "Type=\"tt:ReferenceToken\"/></tt:Source>"
+        "<tt:Data><tt:SimpleItemDescription Name=\"State\" "
+        "Type=\"xs:boolean\"/></tt:Data>"
+        "</tev:MessageDescription>"
+        "</tev:GetEventPropertiesResponse>")
+
+
+def r_events_create_pull_point_subscription(body=""):
+    now, end = _event_time(60)
+    return envelope(
+        f"<tev:CreatePullPointSubscriptionResponse {EVENTS_NS}>"
+        "<tev:SubscriptionReference>"
+        f"<wsa:Address>{EVENTS_SUB_SERVICE}</wsa:Address>"
+        "</tev:SubscriptionReference>"
+        f"<wsnt:CurrentTime>{now}</wsnt:CurrentTime>"
+        f"<wsnt:TerminationTime>{end}</wsnt:TerminationTime>"
+        "</tev:CreatePullPointSubscriptionResponse>")
+
+
+def r_events_pull_messages(body=""):
+    now, end = _event_time(60)
+    return envelope(
+        f"<tev:PullMessagesResponse {EVENTS_NS}>"
+        f"<tev:CurrentTime>{now}</tev:CurrentTime>"
+        f"<tev:TerminationTime>{end}</tev:TerminationTime>"
+        "</tev:PullMessagesResponse>")
+
+
+def r_events_unsubscribe(body=""):
+    return envelope(
+        f"<tev:UnsubscribeResponse {EVENTS_NS}/>")
+
+
+def r_events_renew(body=""):
+    now, end = _event_time(60)
+    return envelope(
+        f"<tev:RenewResponse {EVENTS_NS}>"
+        f"<wsnt:CurrentTime>{now}</wsnt:CurrentTime>"
+        f"<wsnt:TerminationTime>{end}</wsnt:TerminationTime>"
+        "</tev:RenewResponse>")
+
+
 # action 名称 -> 处理函数
 HANDLERS = {
     "GetSystemDateAndTime": r_get_system_date_and_time,
@@ -797,24 +1091,19 @@ HANDLERS = {
     "GetVideoSources": r_get_video_sources,
     "GetVideoSourceConfigurations": r_get_video_source_configurations,
     "GetVideoEncoderConfigurations": r_get_video_encoder_configurations,
+    "GetVideoEncoderConfiguration": r_get_video_encoder_configuration,
     "GetProfiles": r_get_profiles,
     "GetStreamUri": r_get_stream_uri,
     "GetSnapshotUri": r_get_snapshot_uri,
+    "GetAudioSources": r_get_audio_sources,
+    "GetAudioSourceConfigurations": r_get_audio_source_configurations,
+    "GetAudioEncoderConfigurations": r_get_audio_encoder_configurations,
     # 写操作直接返回成功，避免客户端因不支持而放弃设备
     "SetVideoEncoderConfiguration": lambda: envelope(
         "<trt:SetVideoEncoderConfigurationResponse/>"),
     "SetVideoSourceConfiguration": lambda: envelope(
         "<trt:SetVideoSourceConfigurationResponse/>"),
-    "GetVideoEncoderConfigurationOptions": lambda: envelope(
-        "<trt:GetVideoEncoderConfigurationOptionsResponse>"
-        "<trt:Options>"
-        f"<tt:QualityRange><tt:Min>1</tt:Min><tt:Max>5</tt:Max></tt:QualityRange>"
-        f"<tt:H264><tt:ResolutionsAvailable><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height>"
-        "</tt:ResolutionsAvailable>"
-        f"<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>{FPS}</tt:Max></tt:FrameRateRange>"
-        "<tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>"
-        "<tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported></tt:H264>"
-        "</trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>"),
+    "GetVideoEncoderConfigurationOptions": r_get_video_encoder_configuration_options,
     # PTZ 服务
     "GetNodes": r_ptz_get_nodes,
     "GetNode": r_ptz_get_node,
@@ -832,27 +1121,122 @@ HANDLERS = {
     "GotoPreset": r_ptz_goto_preset,
     "RemovePreset": r_ptz_remove_preset,
     "SendAuxiliaryCommand": r_ptz_send_auxiliary_command,
+    # Events 服务
+    "GetEventProperties": r_events_get_event_properties,
+    "CreatePullPointSubscription": r_events_create_pull_point_subscription,
+    "PullMessages": r_events_pull_messages,
+    "Unsubscribe": r_events_unsubscribe,
+    "Renew": r_events_renew,
 }
 
 
 def r_device_get_service_capabilities():
     return envelope(
         "<tds:GetServiceCapabilitiesResponse>"
-        '<tds:Capabilities Network="true" Security="false" System="true" '
+        f'<tds:Capabilities Network="true" '
+        f'Security="{"true" if AUTH_ENABLED else "false"}" System="true" '
         'AuxiliaryCommands="false"/>'
         "</tds:GetServiceCapabilitiesResponse>"
     )
 
-# 这些查询不需要认证
+
+# 这些查询按 ONVIF 惯例允许匿名
 PUBLIC_ACTIONS = {
     "GetSystemDateAndTime", "GetCapabilities", "GetServices",
     "GetDeviceInformation", "GetNetworkInterfaces",
 }
 
 
+def _b64decode(text):
+    try:
+        return base64.b64decode((text or "").strip())
+    except (ValueError, TypeError):
+        return b""
+
+
+def _user_token(body):
+    """解析 WS-Security UsernameToken。"""
+    m = re.search(
+        r"<(?:\w+:)?UsernameToken\b[^>]*>(.*?)</(?:\w+:)?UsernameToken>",
+        body, re.S)
+    if not m:
+        return None
+    inner = m.group(1)
+    user = _text(inner, "Username")
+    if not user:
+        return None
+    attrs = _element(inner, "Password")
+    password = _text(inner, "Password")
+    if "PasswordDigest" in attrs:
+        return {
+            "user": user, "password": password, "mode": "digest",
+            "nonce": _b64decode(_text(inner, "Nonce")),
+            "created": _text(inner, "Created"),
+        }
+    return {"user": user, "password": password, "mode": "text"}
+
+
+def _basic_token(headers):
+    auth = headers.get("Authorization") or ""
+    if not auth.lower().startswith("basic "):
+        return None
+    try:
+        raw = base64.b64decode(auth.split(None, 1)[1]).decode("utf-8", "ignore")
+    except (ValueError, TypeError):
+        return None
+    if ":" not in raw:
+        return None
+    user, password = raw.split(":", 1)
+    return {"user": user, "password": password, "mode": "text"}
+
+
+def _same(left, right):
+    """常量时间比较；转字节以支持非 ASCII 账号密码。"""
+    return hmac.compare_digest(
+        str(left).encode("utf-8"), str(right).encode("utf-8"))
+
+
+def _credentials_ok(token):
+    if not _same(token["user"].strip(), AUTH_USER):
+        return False
+    if token["mode"] == "digest":
+        raw = hashlib.sha1(
+            token["nonce"] + token["created"].encode("utf-8")
+            + AUTH_PASS.encode("utf-8")).digest()
+        expected = base64.b64encode(raw).decode("ascii")
+        return _same(token["password"].strip(), expected)
+    return _same(token["password"].strip(), AUTH_PASS)
+
+
+def authorize(body, headers, action):
+    """返回 ok / deny / anonymous。
+
+    只要请求带了凭据就必须校验，错误密码一律拒绝；
+    没带凭据时按 auth.require 决定是否放行。
+    """
+    token = _user_token(body) or _basic_token(headers)
+    if token:
+        return "ok" if _credentials_ok(token) else "deny"
+    if AUTH_ENABLED and "<UsernameToken" in body:
+        # 有 UsernameToken 但缺用户名，按认证失败处理，避免绕过
+        return "deny"
+    if AUTH_ENABLED and AUTH_REQUIRE and action not in PUBLIC_ACTIONS:
+        return "deny"
+    return "anonymous"
+
+
 def dispatch(action: str, body: str, path: str = "") -> str:
     name = action.rsplit("/", 1)[-1] if "/" in action else action
     if name == "GetServiceCapabilities":
+        if "events" in path:
+            return r_events_get_service_capabilities(body)
+        if "media" in path:
+            return envelope(
+                "<trt:GetServiceCapabilitiesResponse>"
+                '<trt:Capabilities SnapshotUri="true" Rotation="false" '
+                'VideoSourceMode="false" OSD="false" TemporaryOSDText="false" '
+                'EXICompression="false"/>'
+                "</trt:GetServiceCapabilitiesResponse>")
         if "device_service" in path or not path:
             return r_device_get_service_capabilities()
         return r_ptz_get_service_capabilities(body)
@@ -885,10 +1269,43 @@ class Handler(BaseHTTPRequestHandler):
         name = action.rsplit("/", 1)[-1]
         print(f"[onvif] {self.client_address[0]} -> {name}")
         _traffic_add(action=name)
+
+        decision = authorize(body, self.headers, name)
+        if decision == "deny":
+            print(f"[onvif] {name} 认证失败，返回 401")
+            self._send_unauthorized()
+            return
+        if decision == "anonymous":
+            print(f"[onvif] {name} 匿名访问")
+
         xml = dispatch(action, body, self.path)
         data = xml.encode("utf-8")
         _traffic_add(tx=len(data))
         self.send_response(200)
+        self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_unauthorized(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope" '
+            'xmlns:ter="http://www.onvif.org/ver10/error">'
+            "<env:Body><env:Fault>"
+            "<env:Code><env:Value>env:Sender</env:Value>"
+            "<env:Subcode><env:Value>ter:NotAuthorized</env:Value></env:Subcode>"
+            "</env:Code>"
+            '<env:Reason><env:Text xml:lang="en">Sender not authorized</env:Text>'
+            "</env:Reason></env:Fault></env:Body></env:Envelope>"
+        )
+        data = xml.encode("utf-8")
+        _traffic_add(tx=len(data))
+        self.send_response(401)
+        self.send_header(
+            "WWW-Authenticate",
+            'Basic realm="CamSimGBS ONVIF", '
+            'WSSE profile="UsernameToken"')
         self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()

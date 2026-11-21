@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta
 
@@ -79,6 +80,10 @@ PASSWORD = DEV["password"]
 LOCAL_PORT = int(DEV.get("local_port", 15090))
 REGISTER_EXPIRE = int(DEV.get("register_expire", 3600))
 HEARTBEAT = int(DEV.get("heartbeat", 60))
+# 设备是否支持移动位置订阅（0/1），平台据此显示 positionCapability
+POSITION_CAPABILITY = 1 if int(DEV.get("position_capability", 1)) else 0
+LONGITUDE = DEV.get("longitude", 116.397128)
+LATITUDE = DEV.get("latitude", 39.916527)
 
 CH = CFG["channel"]
 CHANNEL_ID = CH["id"]
@@ -120,8 +125,26 @@ def detect_ip():
         s.close()
 
 
+def _rtsp_url():
+    """媒体源地址；auto 时按 onvif.json 的 RTSP 认证配置拼凭据。"""
+    if RTSP_URL_CFG not in ("auto", "", None):
+        return RTSP_URL_CFG
+    userinfo = ""
+    try:
+        with open(os.path.join(paths.CONFIG_DIR, "onvif.json"),
+                  "r", encoding="utf-8-sig") as f:
+            auth = (json.load(f) or {}).get("rtsp_auth") or {}
+        if auth.get("enabled") and auth.get("username"):
+            user = urllib.parse.quote(str(auth["username"]), safe="")
+            pwd = urllib.parse.quote(str(auth.get("password", "")), safe="")
+            userinfo = f"{user}:{pwd}@"
+    except (OSError, ValueError):
+        pass
+    return f"rtsp://{userinfo}127.0.0.1:8554/live"
+
+
 LOCAL_IP = detect_ip()
-RTSP_URL = f"rtsp://127.0.0.1:8554/live" if RTSP_URL_CFG in ("auto", "", None) else RTSP_URL_CFG
+RTSP_URL = _rtsp_url()
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("0.0.0.0", LOCAL_PORT))
@@ -345,7 +368,8 @@ def on_catalog(sn):
         f"<CivilCode>{DEV.get('civil_code', '340200')}</CivilCode><Address>Address</Address>"
         f"<Parental>0</Parental><ParentID>{DEVICE_ID}</ParentID>"
         f"<SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy>"
-        f"<Status>ON</Status></Item></DeviceList></Response>"
+        f"<Status>ON</Status><Position>{POSITION_CAPABILITY}</Position>"
+        f"</Item></DeviceList></Response>"
     )
     send_message(body)
     log("[SIP] Catalog 应答")
@@ -360,10 +384,38 @@ def on_device_info(sn):
         f"<Manufacturer>{DEV.get('manufacturer', 'USB')}</Manufacturer>"
         f"<Model>{DEV.get('model', 'USB-CAM-1080P')}</Model>"
         f"<Firmware>{DEV.get('firmware', '1.0.0')}</Firmware>"
-        f"<Channel>1</Channel></Response>"
+        f"<Channel>1</Channel>"
+        f"<PositionCapability>{POSITION_CAPABILITY}</PositionCapability>"
+        f"<Longitude>{LONGITUDE}</Longitude><Latitude>{LATITUDE}</Latitude>"
+        f"</Response>"
     )
     send_message(body)
     log("[SIP] DeviceInfo 应答")
+
+
+def on_preset_query(sn, body=""):
+    """预置位查询应答；没有预置位时返回空列表，平台不应再等到超时。"""
+    device_id = _text_of(body, "DeviceID") or CHANNEL_ID
+    presets = (PTZ.snapshot().get("presets") or {})
+    items = []
+    for key in sorted(presets, key=lambda x: int(x) if str(x).isdigit() else 0):
+        try:
+            index = int(key)
+        except ValueError:
+            continue
+        items.append(
+            f"<Item><PresetID>{index}</PresetID>"
+            f"<PresetName>预置位{index}</PresetName></Item>")
+    payload = (
+        XML_HEAD
+        + f"<Response><CmdType>PresetQuery</CmdType><SN>{sn}</SN>"
+        f"<DeviceID>{device_id}</DeviceID>"
+        f"<SumNum>{len(items)}</SumNum>"
+        f'<PresetList Num="{len(items)}">{"".join(items)}</PresetList>'
+        f"</Response>"
+    )
+    send_message(payload)
+    log(f"[SIP] PresetQuery 应答，共 {len(items)} 个预置位")
 
 
 def on_device_status(sn):
@@ -719,6 +771,8 @@ def handle_request(msg, addr):
             on_device_status(sn)
         elif ctype == "RecordInfo":
             on_record_info(sn, msg["body"])
+        elif ctype == "PresetQuery":
+            on_preset_query(sn, msg["body"])
         elif ctype == "DeviceControl":
             on_device_control(sn, msg["body"])
         else:

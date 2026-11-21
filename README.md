@@ -5,14 +5,14 @@
 ## 架构
 
 ```
-                         ┌── RTSP ──────→ rtsp://<IP>:8554/live
-USB Camera ── ffmpeg ──→ MediaMTX
+                         ┌── RTSP ──────→ rtsp://<IP>:8554/live（主码流）
+USB Camera ── ffmpeg ──→ MediaMTX        rtsp://<IP>:8554/live_sub（子码流）
   (MJPG 1080p30)         ├── ONVIF ─────→ http://<IP>:8000/onvif/device_service
-                         │                 （SOAP + WS-Discovery，媒体地址复用上述 RTSP）
+                         │                 （SOAP + WS-Security + WS-Discovery）
                          └── GB28181 ───→ SIP 注册到上级平台，INVITE 时拉 RTSP → PS/RTP 推流
 ```
 
-只做一次采集和编码，三种协议共用同一路 H.264 流。
+只做一次采集，同一路信号编码出主、辅两路 H.264/H.265，三种协议共用。
 
 ## 目录
 
@@ -53,7 +53,8 @@ usb-camera-sim/
 ├─ tests/
 │  ├─ mock_platform.py     本地假 GB28181 平台（闭环自测）
 │  ├─ test_ptz.py          云台与流量回归自测
-│  └─ test_playback.py     回放与 DeviceControl 端到端自测
+│  ├─ test_playback.py     回放与 DeviceControl 端到端自测
+│  └─ test_defects.py      认证、双码流、音频/事件、国标预置位回归
 └─ logs/                   运行日志
 ```
 
@@ -149,8 +150,15 @@ powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 
 1. EasyNVR → 设备管理 → 添加设备 → 选择 ONVIF
 2. IP 填本机地址，端口填 `8000`
-3. 用户名/密码留空或任意（本模拟器不校验）
-4. 保存后应能自动拉取 `rtsp://<IP>:8554/live`
+3. 用户名 `admin`、密码 `admin123`（在配置页可改）
+4. 保存后应能自动拉取主码流 `rtsp://<IP>:8554/live`
+
+设备返回两个 Profile：`MainStream`（1920×1080）与 `SubStream`（640×360），平台可用子码流验证主辅切换。
+
+认证规则：
+
+- 请求里带了 `UsernameToken` 或 HTTP Basic，凭据必须正确，否则返回 HTTP 401。
+- 未带凭据时默认仍放行（方便发现与调试）；把 `auth.require` 设为 `true` 后，除设备信息类查询外全部要求认证。
 
 EasyNVR 若支持自动发现，需保证两台机器在同一网段，且放行 UDP 3702 组播。
 
@@ -198,7 +206,15 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 |---|---|
 | `http_port` | ONVIF HTTP 端口，默认 8000 |
 | `rtsp_url` | `auto` 表示自动用 `rtsp://<本机IP>:8554/live` |
-| `width/height/fps/bitrate` | 上报给平台的视频参数，需与实际流一致 |
+| `width/height/fps/bitrate` | 主码流参数，需与实际流一致 |
+| `codec` | `h264` 或 `h265`；H.265 仅用于验证编码切换，国标 2016 平台建议保持 H.264 |
+| `sub_stream.*` | 子码流开关与 `width/height/fps/bitrate`，对应 `live_sub` |
+| `audio.enabled` | 是否在 ONVIF Profile 中声明 AAC 音轨 |
+| `auth.enabled` | ONVIF 凭据校验总开关 |
+| `auth.username/password` | ONVIF 账号密码，默认 `admin` / `admin123` |
+| `auth.require` | `true` 时，非设备信息类请求必须带凭据 |
+| `rtsp_auth.enabled` | RTSP 取流认证开关，开启后 MediaMTX 要求读写账号 |
+| `rtsp_auth.username/password` | RTSP 账号密码，开启后 ONVIF 返回带凭据的取流地址 |
 
 ### config/gb28181.json
 
@@ -213,6 +229,10 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | `media.rtsp_url` | `auto` = MediaMTX；也可填其他 RTSP 源 |
 | `media.protocol_version` | `2016` 或 `2022`，影响 `X-GB-Ver`、SDP 字段和字符集 |
 | `media.rtp_payload_size` | RTP 负载大小，默认 1200（适配 VPN/隧道 MTU） |
+| `device.position_capability` | 移动位置能力，`1` 表示支持，平台设备详情显示 positionCapability=1 |
+| `device.longitude/latitude` | 上报的经纬度 |
+
+设备支持 `PresetQuery` 预置位查询：有预置位返回完整列表，没有则返回 `SumNum=0` 的空 `PresetList`，不会让平台等到超时。
 
 ### 摄像头 / 麦克风名称
 
@@ -286,6 +306,9 @@ python gb28181\device.py
 # 4. 云台与流量回归（需要服务已启动）
 python tests\test_ptz.py
 python tests\test_ptz.py --unit   # 只跑解析和状态机
+
+# 5. 认证、双码流、音频/事件、国标预置位回归
+python tests\test_defects.py
 ```
 
 正常时假平台会输出：
@@ -308,6 +331,10 @@ OK: RTP received
 **2. ONVIF 自动发现不到**
 
 WS-Discovery 依赖 UDP 3702 组播，跨网段、云服务器通常不通。直接在平台里手动填 `IP:8000`。
+
+**2.1 ONVIF 返回 401**
+
+默认账号是 `admin` / `admin123`，可在配置页修改。平台里填了错误密码会直接收到 401，这是预期行为。若平台第一步匿名查询也失败，检查 `auth.require` 是否为 `true`。
 
 **3. 摄像头被其他程序占用**
 

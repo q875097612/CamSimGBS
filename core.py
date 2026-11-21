@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 import paths
@@ -229,29 +230,89 @@ def ffmpeg_exe():
     return paths.ffmpeg_exe()
 
 
+def onvif_config():
+    return load_json("onvif.json", {}) or {}
+
+
+def rtsp_auth_config():
+    return onvif_config().get("rtsp_auth") or {}
+
+
+def rtsp_publish_url(path):
+    """推流地址；开启 RTSP 认证时带上发布账号。"""
+    auth = rtsp_auth_config()
+    userinfo = ""
+    if auth.get("enabled") and auth.get("username"):
+        user = urllib.parse.quote(str(auth["username"]), safe="")
+        pwd = urllib.parse.quote(str(auth.get("password", "")), safe="")
+        userinfo = f"{user}:{pwd}@"
+    return f"rtsp://{userinfo}127.0.0.1:8554/{path}"
+
+
+def _video_args(fps, bitrate, codec="h264"):
+    gop = fps * 2
+    args = ["-pix_fmt", "yuv420p"]
+    if codec == "h265":
+        args += [
+            "-c:v", "libx265", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-x265-params",
+            f"bframes=0:keyint={gop}:min-keyint={gop}:scenecut=0:repeat-headers=1",
+        ]
+    else:
+        args += [
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+            "-profile:v", "main",
+            "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+        ]
+    args += [
+        "-b:v", f"{bitrate}k", "-maxrate", f"{int(bitrate * 1.2)}k",
+        "-bufsize", f"{int(bitrate * 1.5)}k",
+    ]
+    return args
+
+
 def ffmpeg_cmd():
-    cfg = load_json("onvif.json", {}) or {}
+    cfg = onvif_config()
     cam = cfg.get("camera") or "1080P USB Camera"
     mic = cfg.get("microphone") or "麦克风 (1080P USB Camera-Audio)"
-    w = cfg.get("width", 1920)
-    h = cfg.get("height", 1080)
-    fps = cfg.get("fps", 30)
-    bitrate = cfg.get("bitrate", 3000)
-    return [
+    w = int(cfg.get("width", 1920))
+    h = int(cfg.get("height", 1080))
+    fps = int(cfg.get("fps", 30))
+    bitrate = int(cfg.get("bitrate", 3000))
+    codec = str(cfg.get("codec", "h264")).lower()
+    if codec not in ("h264", "h265"):
+        codec = "h264"
+
+    sub = cfg.get("sub_stream") or {}
+    sub_on = bool(sub.get("enabled", True))
+    sw = int(sub.get("width", 640))
+    sh = int(sub.get("height", 360))
+    sfps = int(sub.get("fps", 15))
+    sbitrate = int(sub.get("bitrate", 800))
+
+    cmd = [
         ffmpeg_exe(), "-hide_banner", "-loglevel", "warning",
         "-f", "dshow", "-rtbufsize", "256M", "-vcodec", "mjpeg",
         "-video_size", f"{w}x{h}", "-framerate", str(fps),
         "-i", f"video={cam}",
         "-f", "dshow", "-rtbufsize", "64M", "-i", f"audio={mic}",
-        "-map", "0:v", "-map", "1:a",
-        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-        "-profile:v", "main", "-pix_fmt", "yuv420p",
-        "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0",
-        "-b:v", f"{bitrate}k", "-maxrate", f"{int(bitrate * 1.2)}k",
-        "-bufsize", f"{int(bitrate * 1.5)}k",
-        "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
-        "-f", "rtsp", "-rtsp_transport", "tcp", "rtsp://127.0.0.1:8554/live",
     ]
+    audio_args = ["-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2"]
+
+    # 主码流
+    cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += _video_args(fps, bitrate, codec)
+    cmd += audio_args + ["-f", "rtsp", "-rtsp_transport", "tcp",
+                         rtsp_publish_url("live")]
+
+    # 子码流：同一采集源缩放后单独编码，平台可验证主辅切换
+    if sub_on:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0",
+                "-vf", f"scale={sw}:{sh}", "-r", str(sfps)]
+        cmd += _video_args(sfps, sbitrate, codec)
+        cmd += audio_args + ["-f", "rtsp", "-rtsp_transport", "tcp",
+                             rtsp_publish_url("live_sub")]
+    return cmd
 
 
 def service_cmd(name):
@@ -285,13 +346,55 @@ def spawn(name, cmd, cwd=ROOT):
     return PROCS[name]
 
 
+AUTH_BEGIN = "# >>> camsimgbs-rtsp-auth"
+AUTH_END = "# <<< camsimgbs-rtsp-auth"
+
+
+def _yaml_str(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def write_mediamtx_config():
+    """生成 MediaMTX 配置：源码配置 + 可选的 RTSP 认证块。
+
+    输出到 runtime/mediamtx.yml，不覆盖仓库里的模板。
+    """
+    base = os.path.join(CONFIG_DIR, "mediamtx.yml")
+    with open(base, "r", encoding="utf-8-sig") as f:
+        text = f.read()
+
+    head, _, rest = text.partition(AUTH_BEGIN)
+    if rest:
+        _, _, tail = rest.partition(AUTH_END)
+        text = head.rstrip() + "\n" + tail.lstrip()
+    text = text.rstrip() + "\n"
+
+    auth = rtsp_auth_config()
+    if auth.get("enabled"):
+        user = _yaml_str(auth.get("username", ""))
+        pwd = _yaml_str(auth.get("password", ""))
+        text += (
+            f"\n{AUTH_BEGIN}\n"
+            "pathDefaults:\n"
+            f"  readUser: {user}\n  readPass: {pwd}\n"
+            f"  publishUser: {user}\n  publishPass: {pwd}\n"
+            f"{AUTH_END}\n"
+        )
+
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    out = os.path.join(RUNTIME_DIR, "mediamtx.yml")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(text)
+    return out
+
+
 def ensure_mediamtx():
     if tcp_open(8554):
         return
     exe = os.path.join(BIN_DIR, "mediamtx", "mediamtx.exe")
     if not os.path.exists(exe):
         raise FileNotFoundError(f"缺少 {exe}")
-    cfg = os.path.join(CONFIG_DIR, "mediamtx.yml")
+    cfg = write_mediamtx_config()
     os.makedirs(LOG_DIR, exist_ok=True)
     logf = open(os.path.join(LOG_DIR, "mediamtx.log"), "ab")
     subprocess.Popen(
