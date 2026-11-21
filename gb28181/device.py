@@ -399,6 +399,25 @@ def on_device_info(sn):
     log("[SIP] DeviceInfo 应答")
 
 
+def on_config_download(sn, body=""):
+    """ConfigDownload 应答：wvp 从 BasicParam 读取位置能力等参数。"""
+    device_id = _text_of(body, "DeviceID") or DEVICE_ID
+    payload = (
+        XML_HEAD
+        + f"<Response><CmdType>ConfigDownload</CmdType><SN>{sn}</SN>"
+        f"<DeviceID>{device_id}</DeviceID><Result>OK</Result>"
+        "<BasicParam>"
+        f"<HeartBeatInterval>{HEARTBEAT}</HeartBeatInterval>"
+        "<HeartBeatCount>3</HeartBeatCount>"
+        f"<PositionCapability>{POSITION_CAPABILITY}</PositionCapability>"
+        "</BasicParam>"
+        "</Response>"
+    )
+    send_message(payload)
+    log(f"[SIP] ConfigDownload 应答 BasicParam PositionCapability="
+        f"{POSITION_CAPABILITY}")
+
+
 def on_preset_query(sn, body=""):
     """预置位查询应答；没有预置位时返回空列表，平台不应再等到超时。"""
     device_id = _text_of(body, "DeviceID") or CHANNEL_ID
@@ -867,6 +886,8 @@ def handle_request(msg, addr):
             on_record_info(sn, msg["body"])
         elif ctype == "PresetQuery":
             on_preset_query(sn, msg["body"])
+        elif ctype == "ConfigDownload":
+            on_config_download(sn, msg["body"])
         elif ctype == "DeviceControl":
             on_device_control(sn, msg["body"])
         else:

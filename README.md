@@ -237,6 +237,8 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 
 设备接受 `SUBSCRIBE` 移动位置订阅，按 `position_interval` 周期发送 `NOTIFY`（`CmdType=MobilePosition`），经纬度随云台位置产生细微变化，便于平台验证订阅链路。
 
+`ConfigDownload` 返回 `BasicParam`（心跳间隔/次数、`PositionCapability`）。wvp 等平台在设备首次上线时通过该接口读取位置能力，仅靠 DeviceInfo 不够。
+
 ### 摄像头 / 麦克风名称
 
 `scripts/01-rtsp.ps1` 顶部的 `$Camera` 和 `$Microphone` 默认值对应本机设备。换机器时用下面命令查名字：
