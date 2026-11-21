@@ -267,6 +267,124 @@ class FlatButton(tk.Frame):
             width=self._width or 0)
 
 
+class SelectBox(tk.Frame):
+    """细边框下拉选择。
+
+    tk.OptionMenu 在 Windows 高 DPI 下会露出系统指示器方块，
+    这里用 1px 边框 + 自绘三角代替，菜单仍用系统弹出以保证
+    点击外部能正常关闭。
+    """
+
+    def __init__(self, parent, value, options, font_size=9):
+        super().__init__(parent, bg=LINE, bd=0, highlightthickness=0)
+        self._items = [(str(label), str(val)) for label, val in options]
+        self._labels = {val: label for label, val in self._items}
+        self._var = tk.StringVar(value=str(value))
+        self._body = tk.Frame(self, bg="#ffffff")
+        self._body.pack(fill="both", expand=True, padx=1, pady=1)
+        self._label = tk.Label(
+            self._body, text=self._labels.get(str(value), str(value)),
+            bg="#ffffff", fg=TEXT, font=(FONT, font_size), anchor="w",
+            padx=S(8), pady=S(3), cursor="hand2")
+        self._label.pack(side="left", fill="both", expand=True)
+        self._arrow = tk.Canvas(
+            self._body, width=S(20), height=S(20), bg="#ffffff",
+            highlightthickness=0, bd=0, cursor="hand2")
+        self._arrow.pack(side="right", padx=(0, S(2)))
+        self._draw_arrow()
+
+        self._font_size = font_size
+        self._panel = None
+        self._outside_bind = None
+        for widget in (self._label, self._arrow):
+            widget.bind("<Button-1>", self._popup)
+            widget.bind("<Enter>", self._hover_on)
+            widget.bind("<Leave>", self._hover_off)
+
+    def _draw_arrow(self, color=MUTED):
+        self._arrow.delete("all")
+        cx, cy, half = S(10), S(10), S(4)
+        self._arrow.create_polygon(
+            cx - half, cy - half * 0.5,
+            cx + half, cy - half * 0.5,
+            cx, cy + half * 0.7,
+            fill=color, outline="")
+
+    def _hover_on(self, _event=None):
+        self.config(bg=ACCENT)
+        self._label.config(bg="#f7f9fc")
+        self._arrow.config(bg="#f7f9fc")
+        self._draw_arrow(ACCENT)
+
+    def _hover_off(self, _event=None):
+        self.config(bg=LINE)
+        self._label.config(bg="#ffffff")
+        self._arrow.config(bg="#ffffff")
+        self._draw_arrow(MUTED)
+
+    def _popup(self, _event=None):
+        if self._panel is not None:
+            self._close_panel()
+            return
+        panel = tk.Toplevel(self)
+        panel.overrideredirect(True)
+        panel.configure(bg=LINE)
+        body = tk.Frame(panel, bg="#ffffff")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        for label, val in self._items:
+            row = tk.Label(
+                body, text=label, bg="#ffffff", fg=TEXT, anchor="w",
+                padx=S(10), pady=S(5), font=(FONT, self._font_size),
+                cursor="hand2")
+            row.pack(fill="x")
+            row.bind("<Button-1>", lambda e, v=val: self._choose(v))
+            row.bind("<Enter>", lambda e, w=row: w.config(bg=SELECTED_BG))
+            row.bind("<Leave>", lambda e, w=row: w.config(bg="#ffffff"))
+
+        panel.update_idletasks()
+        width = max(self.winfo_width(), panel.winfo_reqwidth())
+        height = panel.winfo_reqheight()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height()
+        if y + height > self.winfo_screenheight():
+            y = max(0, self.winfo_rooty() - height)
+        panel.geometry(f"{width}x{height}+{x}+{y}")
+        panel.lift()
+        panel.focus_force()
+        self._panel = panel
+        panel.bind("<Escape>", lambda e: self._close_panel())
+        panel.bind("<FocusOut>", lambda e: self._close_panel())
+        self._outside_bind = self.winfo_toplevel().bind(
+            "<Button-1>", lambda e: self._close_panel(), add="+")
+
+    def _choose(self, value):
+        self.set(value)
+        self._close_panel()
+
+    def _close_panel(self):
+        panel = self._panel
+        if panel is not None:
+            self._panel = None
+            try:
+                panel.destroy()
+            except tk.TclError:
+                pass
+        if self._outside_bind is not None:
+            try:
+                self.winfo_toplevel().unbind("<Button-1>", self._outside_bind)
+            except tk.TclError:
+                pass
+            self._outside_bind = None
+
+    def get(self):
+        return self._var.get()
+
+    def set(self, value):
+        value = str(value)
+        self._var.set(value)
+        self._label.config(text=self._labels.get(value, value))
+
+
 def draw_nav_icon(canvas, name, color, size=None):
     """侧栏矢量图标：16×16 线性绘制，颜色跟随传入色。"""
     size = size or S(16)
@@ -1737,40 +1855,50 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _choice_options(self, path, values):
+        if path == "codec":
+            return [("H.264", "h264"), ("H.265", "h265")]
+        return [(str(item), str(item)) for item in values]
+
     def _render_form(self, which, data):
         if which != getattr(self, "current_cfg", None):
             return
         self.form_data[which] = data
         fields = GB_FIELDS if which == "gb28181" else ONVIF_FIELDS
+        holder = self.config_holder
+        for col in (0, 1):
+            holder.grid_columnconfigure(col, weight=1, uniform="cfg")
         vars_ = {}
         for idx, spec in enumerate(fields):
             label, path, kind = spec[0], spec[1], spec[2]
-            row = tk.Frame(self.config_holder, bg=BG)
-            row.pack(fill="x", pady=S(5))
-            tk.Label(row, text=label, bg=BG, fg=MUTED, width=12, anchor="w",
+            col = idx % 2
+            row = tk.Frame(holder, bg=BG)
+            row.grid(row=idx // 2, column=col, sticky="ew",
+                     padx=(S(0), S(8)) if col == 0 else (S(8), S(0)),
+                     pady=S(4))
+            tk.Label(row, text=label, bg=BG, fg=MUTED, width=10, anchor="w",
                      font=(FONT, 9)).pack(side="left")
             val = get_path(data, path)
 
-            if kind in ("choice", "bool"):
-                options = ["true", "false"] if kind == "bool" else spec[3]
-                if kind == "bool":
-                    val = "true" if bool(val) else "false"
-                var = tk.StringVar(value=str(val))
-                ttk_box = tk.OptionMenu(row, var, *options)
-                ttk_box.config(relief="flat", bd=0, bg="#ffffff", fg=TEXT,
-                               activebackground="#eef1f4", highlightthickness=1,
-                               highlightbackground="#d9dde2", highlightcolor=ACCENT,
-                               font=(FONT, 9), anchor="w", padx=S(8))
-                ttk_box.pack(side="left", fill="x", expand=True, ipady=S(2))
+            if kind == "bool":
+                val = "true" if bool(val) else "false"
+                widget = SelectBox(
+                    row, val, [("开启", "true"), ("关闭", "false")])
+                widget.pack(side="left", fill="x", expand=True)
+            elif kind == "choice":
+                widget = SelectBox(
+                    row, val, self._choice_options(path, spec[3]))
+                widget.pack(side="left", fill="x", expand=True)
             else:
-                var = tk.StringVar(value=str(val))
-                entry = tk.Entry(row, textvariable=var, relief="flat", bd=0,
+                widget = tk.StringVar(value=str(val))
+                entry = tk.Entry(row, textvariable=widget, relief="flat", bd=0,
                                  bg="#ffffff", fg=TEXT, font=(MONO, 9),
-                                 highlightthickness=1, highlightbackground="#d9dde2",
+                                 highlightthickness=1,
+                                 highlightbackground="#d9dde2",
                                  highlightcolor=ACCENT, insertbackground=TEXT)
                 entry.pack(side="left", fill="x", expand=True, ipady=S(4))
 
-            vars_[path] = (var, kind)
+            vars_[path] = (widget, kind)
         self.forms[which] = vars_
         self.cfg_hint.config(text=f"已加载 {which}.json")
 
