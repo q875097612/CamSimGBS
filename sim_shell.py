@@ -285,7 +285,7 @@ class SelectBox(tk.Frame):
         self._label = tk.Label(
             self._body, text=self._labels.get(str(value), str(value)),
             bg="#ffffff", fg=TEXT, font=(FONT, font_size), anchor="w",
-            padx=S(8), pady=S(3), cursor="hand2")
+            padx=S(8), pady=S(2), cursor="hand2")
         self._label.pack(side="left", fill="both", expand=True)
         self._arrow = tk.Canvas(
             self._body, width=S(20), height=S(20), bg="#ffffff",
@@ -676,7 +676,7 @@ class App:
                 pass
         root.configure(bg=BG)
         root.geometry(f"{S(920)}x{S(640)}")
-        root.minsize(S(820), S(560))
+        root.minsize(S(820), S(600))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Unmap>", self._on_unmap)
         root.bind("<Map>", self._on_map)
@@ -1811,22 +1811,11 @@ class App:
             btn.pack(side="left", padx=(S(0), S(6)))
             self.cfg_tabs[key] = btn
 
-        wrap = tk.Frame(p, bg=BG)
-        wrap.pack(fill="both", expand=True, pady=(S(12), S(0)))
-        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, bd=0)
-        scroll = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
-        holder = tk.Frame(canvas, bg=BG)
-        holder.bind("<Configure>",
-                    lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        win = canvas.create_window((0, 0), window=holder, anchor="nw")
-        canvas.bind("<Configure>",
-                    lambda e: canvas.itemconfigure(win, width=e.width))
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
-        canvas.bind_all("<MouseWheel>",
-                        lambda e: canvas.yview_scroll(int(-e.delta / 120), "units")
-                        if self.page == "config" else None)
+        # 参数区两列铺满，字段数量按默认窗口高度设计，不放滚动条
+        holder = tk.Frame(p, bg=BG)
+        holder.pack(fill="both", expand=True, pady=(S(12), S(0)))
+        holder.grid_columnconfigure(0, weight=1, uniform="cfg")
+        holder.grid_columnconfigure(1, weight=1, uniform="cfg")
         self.config_holder = holder
 
         bottom = tk.Frame(p, bg=BG)
@@ -1876,7 +1865,7 @@ class App:
             row = tk.Frame(holder, bg=BG)
             row.grid(row=idx // 2, column=col, sticky="ew",
                      padx=(S(0), S(8)) if col == 0 else (S(8), S(0)),
-                     pady=S(4))
+                     pady=S(2))
             tk.Label(row, text=label, bg=BG, fg=MUTED, width=10, anchor="w",
                      font=(FONT, 9)).pack(side="left")
             val = get_path(data, path)
@@ -1897,7 +1886,7 @@ class App:
                                  highlightthickness=1,
                                  highlightbackground="#d9dde2",
                                  highlightcolor=ACCENT, insertbackground=TEXT)
-                entry.pack(side="left", fill="x", expand=True, ipady=S(4))
+                entry.pack(side="left", fill="x", expand=True, ipady=S(3))
 
             vars_[path] = (widget, kind)
         self.forms[which] = vars_
