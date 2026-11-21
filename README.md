@@ -214,6 +214,44 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 ffmpeg -f dshow -list_devices true -i dummy
 ```
 
+## 打包
+
+生成免安装目录，目标机不需要装 Python。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+产物在 `dist\CamSimGBS\`，双击 `CamSimGBS.exe` 运行：
+
+```
+dist\CamSimGBS\
+├─ CamSimGBS.exe          客户端
+├─ _internal\             Python 运行时与 Tk
+├─ bin\
+│  ├─ mediamtx\           RTSP 服务
+│  └─ ffmpeg\ffmpeg.exe   采集、预览、快照、国标推流共用
+├─ config\                首次运行自动生成，可直接编辑
+├─ logs\
+└─ runtime\
+```
+
+打包前提：
+
+- 安装 PyInstaller：`python -m pip install pyinstaller`
+- 准备好 `bin\mediamtx\mediamtx.exe`
+- `ffmpeg` 优先用 `bin\ffmpeg\ffmpeg.exe`，没有则从 PATH 复制一份
+
+打包后 `sys.executable` 指向客户端自身，所以 ONVIF / GB28181 服务进程由 `CamSimGBS.exe --service onvif|gb28181` 自调启动；配置、日志、运行状态都写入 exe 所在目录，不会落到临时解包目录。
+
+命令行兜底（给脚本和自检用，不占界面入口）：
+
+```powershell
+CamSimGBS.exe --start-all
+CamSimGBS.exe --stop-all
+CamSimGBS.exe --page=traffic
+```
+
 ## 自测
 
 ```powershell

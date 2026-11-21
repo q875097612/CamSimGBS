@@ -22,10 +22,22 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_PATH = os.path.join(ROOT, "config", "onvif.json")
-LOG_DIR = os.path.join(ROOT, "logs")
-RUNTIME_DIR = os.path.join(ROOT, "runtime")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import paths  # noqa: E402
+
+ROOT = paths.APP_DIR
+CONFIG_PATH = os.path.join(paths.CONFIG_DIR, "onvif.json")
+LOG_DIR = paths.LOG_DIR
+RUNTIME_DIR = paths.RUNTIME_DIR
+
+paths.ensure_config()
+
+# pythonw 与打包后的无窗口进程里，子进程不能弹控制台
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -904,9 +916,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             import subprocess
             subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                [paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
                  "-rtsp_transport", "tcp", "-i", RTSP_URL, "-frames:v", "1", "-q:v", "3", path],
-                timeout=8, check=False,
+                timeout=8, check=False, creationflags=CREATE_NO_WINDOW,
             )
             with open(path, "rb") as f:
                 data = f.read()

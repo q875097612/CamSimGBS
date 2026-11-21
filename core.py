@@ -23,10 +23,15 @@ import threading
 import time
 import urllib.request
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-CONFIG_DIR = os.path.join(ROOT, "config")
-LOG_DIR = os.path.join(ROOT, "logs")
-RUNTIME_DIR = os.path.join(ROOT, "runtime")
+import paths
+
+ROOT = paths.APP_DIR
+CONFIG_DIR = paths.CONFIG_DIR
+LOG_DIR = paths.LOG_DIR
+RUNTIME_DIR = paths.RUNTIME_DIR
+BIN_DIR = paths.BIN_DIR
+
+paths.ensure_config()
 
 # pythonw 下启动子进程时禁止弹控制台窗口
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -219,6 +224,11 @@ def camera_name():
     return cfg.get("camera") or "1080P USB Camera"
 
 
+def ffmpeg_exe():
+    """优先用随包的 bin/ffmpeg/ffmpeg.exe，没有则回退到系统 PATH。"""
+    return paths.ffmpeg_exe()
+
+
 def ffmpeg_cmd():
     cfg = load_json("onvif.json", {}) or {}
     cam = cfg.get("camera") or "1080P USB Camera"
@@ -228,7 +238,7 @@ def ffmpeg_cmd():
     fps = cfg.get("fps", 30)
     bitrate = cfg.get("bitrate", 3000)
     return [
-        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        ffmpeg_exe(), "-hide_banner", "-loglevel", "warning",
         "-f", "dshow", "-rtbufsize", "256M", "-vcodec", "mjpeg",
         "-video_size", f"{w}x{h}", "-framerate", str(fps),
         "-i", f"video={cam}",
@@ -242,6 +252,21 @@ def ffmpeg_cmd():
         "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
         "-f", "rtsp", "-rtsp_transport", "tcp", "rtsp://127.0.0.1:8554/live",
     ]
+
+
+def service_cmd(name):
+    """服务进程启动命令。
+
+    源码运行时用解释器执行脚本；打包后 exe 以 --service 自调，
+    避免 sys.executable 指向客户端自身导致递归启动。
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--service", name]
+    script = {
+        "onvif": os.path.join("onvif", "onvif_server.py"),
+        "gb28181": os.path.join("gb28181", "device.py"),
+    }[name]
+    return [sys.executable, "-u", script]
 
 
 def spawn(name, cmd, cwd=ROOT):
@@ -263,7 +288,7 @@ def spawn(name, cmd, cwd=ROOT):
 def ensure_mediamtx():
     if tcp_open(8554):
         return
-    exe = os.path.join(ROOT, "bin", "mediamtx", "mediamtx.exe")
+    exe = os.path.join(BIN_DIR, "mediamtx", "mediamtx.exe")
     if not os.path.exists(exe):
         raise FileNotFoundError(f"缺少 {exe}")
     cfg = os.path.join(CONFIG_DIR, "mediamtx.yml")
@@ -286,14 +311,14 @@ def start_service(name):
             spawn("ffmpeg", ffmpeg_cmd())
     elif name == "onvif":
         if not tcp_open(8000):
-            spawn("onvif", [sys.executable, "-u", "onvif/onvif_server.py"])
+            spawn("onvif", service_cmd("onvif"))
     elif name == "gb28181":
         # 15090 被残留进程占用但没有本地控制口时，先清理再启动
         if udp_listening(15090) and not tcp_open(15091, timeout=0.2):
             kill_port(15090, "UDP")
             time.sleep(0.3)
         if not udp_listening(15090):
-            spawn("gb28181", [sys.executable, "-u", "gb28181/device.py"])
+            spawn("gb28181", service_cmd("gb28181"))
     else:
         raise ValueError(name)
 

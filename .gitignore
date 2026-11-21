@@ -6,6 +6,11 @@ runtime/
 # 二进制依赖，体积大，按 README 自行准备
 bin/easygbd/
 bin/mediamtx/
+bin/ffmpeg/
+
+# 打包产物
+build/
+dist/
 
 # Python
 __pycache__/

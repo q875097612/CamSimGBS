@@ -28,15 +28,27 @@ import uuid
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-from ptz import PtzController, parse_ptz_cmd  # noqa: E402
+_ROOT = os.path.dirname(HERE)
+for _p in (HERE, _ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-ROOT = os.path.dirname(HERE)
+try:  # 包导入（打包后与 --service 分流）
+    from .ptz import PtzController, parse_ptz_cmd  # noqa: F401
+except ImportError:  # 直接运行脚本
+    from ptz import PtzController, parse_ptz_cmd  # noqa: F401,E402
+
+import paths  # noqa: E402
+
 CONFIG_PATH = (os.environ.get("USB_SIM_GB_CONFIG")
-               or os.path.join(ROOT, "config", "gb28181.json"))
-LOG_DIR = os.path.join(ROOT, "logs")
-RUNTIME_DIR = os.path.join(ROOT, "runtime")
+               or os.path.join(paths.CONFIG_DIR, "gb28181.json"))
+LOG_DIR = paths.LOG_DIR
+RUNTIME_DIR = paths.RUNTIME_DIR
+
+paths.ensure_config()
+
+# pythonw 与打包后的无窗口进程里，子进程不能弹控制台
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -593,12 +605,13 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live"):
     log(f"[MEDIA] 开始{label}推流 -> {ip}:{port} "
         f"{'TCP' if tcp else 'UDP'} PT={pt} SSRC={ssrc:08X}")
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp", "-i", RTSP_URL,
         "-c:v", "copy", "-an", "-f", "vob", "-",
     ]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                creationflags=CREATE_NO_WINDOW)
     except OSError as exc:
         log(f"[MEDIA] 无法启动 ffmpeg: {exc}")
         return

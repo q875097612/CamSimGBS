@@ -28,6 +28,7 @@ import urllib.request
 from tkinter import messagebox
 
 import core
+import paths
 
 try:
     from ui_tray import HAS_TRAY, Tray, make_icon
@@ -36,8 +37,9 @@ except Exception:  # noqa: BLE001
     Tray = None
     make_icon = None
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(ROOT, "logs")
+ROOT = paths.APP_DIR
+LOG_DIR = paths.LOG_DIR
+ASSETS_DIR = paths.ASSETS_DIR
 LOCK_PORT = 8091
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 ONVIF_PTZ_URL = "http://127.0.0.1:8000/onvif/ptz_service"
@@ -84,6 +86,124 @@ BLACK = "#111417"
 
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
+
+# 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
+BUTTON_STYLES = {
+    "primary": {
+        "bg": ACCENT, "fg": "#ffffff", "hover": "#2a6399",
+        "press": "#204d78", "border": ACCENT, "disabled": "#a9c2dc",
+    },
+    "secondary": {
+        "bg": "#ffffff", "fg": TEXT, "hover": "#f2f5f8",
+        "press": "#e6eaee", "border": LINE, "disabled": "#b3b9c1",
+    },
+    "danger": {
+        "bg": "#ffffff", "fg": "#b33a3a", "hover": "#fdf4f4",
+        "press": "#f8e6e6", "border": "#e6c9c9", "disabled": "#cfa5a5",
+    },
+    "segment": {
+        "bg": "#ffffff", "fg": TEXT, "hover": "#f2f5f8",
+        "press": "#e6eaee", "border": LINE, "disabled": "#b3b9c1",
+    },
+}
+SELECTED_BG = "#e8edf5"
+
+
+class FlatButton(tk.Frame):
+    """带边框、悬停与按下反馈的按钮。
+
+    tk.Button 在 Windows 的 flat 模式下边框几乎不可见，
+    这里用外框做 1px 边框、内层 Label 做内容，保证按钮边界清晰。
+    支持普通点击、按住持续动作、以及分段选择器的选中态。
+    """
+
+    def __init__(self, parent, text, command=None, kind="secondary",
+                 width=None, font_size=9, padx=14, pady=5,
+                 press_command=None, release_command=None):
+        self._style = BUTTON_STYLES[kind]
+        super().__init__(parent, bg=self._style["border"], bd=0,
+                         highlightthickness=0)
+        self.command = command
+        self.press_command = press_command
+        self.release_command = release_command
+        self.enabled = True
+        self.selected = False
+        self._kind = kind
+        self._font_size = font_size
+        self._label = tk.Label(
+            self, text=text, bg=self._style["bg"], fg=self._style["fg"],
+            font=(FONT, font_size), padx=S(padx), pady=S(pady),
+            cursor="hand2", anchor="center")
+        if width:
+            self._label.config(width=width)
+        self._label.pack(padx=1, pady=1, fill="both", expand=True)
+        self._label.bind("<Button-1>", self._on_press)
+        self._label.bind("<ButtonRelease-1>", self._on_release)
+        self._label.bind("<Enter>", self._on_enter)
+        self._label.bind("<Leave>", self._on_leave)
+
+    def _base_bg(self):
+        return SELECTED_BG if self.selected else self._style["bg"]
+
+    def _on_enter(self, _event=None):
+        if self.enabled and not self.selected:
+            self._label.config(bg=self._style["hover"])
+
+    def _on_leave(self, _event=None):
+        if self.enabled:
+            self._label.config(bg=self._base_bg())
+
+    def _on_press(self, _event=None):
+        if not self.enabled:
+            return
+        self._label.config(bg=self._style["press"])
+        if self.press_command:
+            self.press_command()
+
+    def _on_release(self, _event=None):
+        if not self.enabled:
+            return
+        self._label.config(bg=self._style["hover"])
+        if self.release_command:
+            self.release_command()
+        elif self.command:
+            self.command()
+
+    def set_selected(self, on):
+        self.selected = bool(on)
+        self._label.config(
+            bg=self._base_bg(),
+            fg=ACCENT if on else self._style["fg"],
+            font=(FONT, self._font_size, "bold" if on else "normal"))
+        super().config(bg=ACCENT if on else self._style["border"])
+
+    def set_kind(self, kind):
+        self._kind = kind
+        self._style = BUTTON_STYLES[kind]
+        super().config(bg=ACCENT if self.selected else self._style["border"])
+        self._label.config(
+            bg=self._base_bg(),
+            fg=(self._style["disabled"] if not self.enabled
+                else (ACCENT if self.selected else self._style["fg"])))
+
+    def config(self, **kw):
+        if "text" in kw:
+            self._label.config(text=kw.pop("text"))
+        if "state" in kw:
+            state = kw.pop("state")
+            self.enabled = state != "disabled"
+            self._label.config(
+                cursor="arrow" if not self.enabled else "hand2",
+                bg=self._base_bg(),
+                fg=(self._style["disabled"] if not self.enabled
+                    else (ACCENT if self.selected else self._style["fg"])))
+        if "command" in kw:
+            self.command = kw.pop("command")
+        if kw:
+            super().config(**kw)
+
+    configure = config
+
 
 SERVICE_META = {
     "rtsp": ("RTSP", "实时视频流"),
@@ -397,16 +517,15 @@ class App:
         card.pack(fill="x", pady=(S(pady[0]), S(pady[1])))
         return card
 
-    def _button(self, parent, text, cmd, primary=False, width=None):
-        return tk.Button(
-            parent, text=text, command=cmd, relief="flat", bd=0,
-            bg=ACCENT if primary else "#ffffff",
-            fg="#ffffff" if primary else TEXT,
-            activebackground="#255a91" if primary else "#eef1f4",
-            activeforeground="#ffffff" if primary else TEXT,
-            highlightbackground=LINE, highlightthickness=0 if primary else 1,
-            padx=S(14), pady=S(5), cursor="hand2", font=(FONT, 9),
-            width=width,
+    def _button(self, parent, text, cmd, primary=False, width=None,
+                kind=None, padx=14, pady=5,
+                press_command=None, release_command=None):
+        return FlatButton(
+            parent, text, cmd,
+            kind=kind or ("primary" if primary else "secondary"),
+            width=width, padx=padx, pady=pady,
+            press_command=press_command,
+            release_command=release_command,
         )
 
     # ---------------- 概览 ----------------
@@ -444,11 +563,9 @@ class App:
                               font=(MONO, 8))
             detail.grid(row=idx, column=3, sticky="we", padx=(S(4), S(12)))
 
-            btn = tk.Button(
-                grid, text="启动", width=5, relief="flat", bd=0, bg=CARD,
-                fg=TEXT, activebackground="#eef1f4", activeforeground=TEXT,
-                highlightthickness=1, highlightbackground=LINE, cursor="hand2",
-                font=(FONT, 8), command=lambda k=key: self.on_toggle(k),
+            btn = FlatButton(
+                grid, "启动", command=lambda k=key: self.on_toggle(k),
+                kind="secondary", width=5, font_size=8, padx=10, pady=3,
             )
             btn.grid(row=idx, column=4, sticky="e")
             self.svc_rows[key] = {"dot": dot, "state": state, "detail": detail,
@@ -458,7 +575,8 @@ class App:
         actions.pack(fill="x", pady=(S(14), S(0)))
         self.btn_start_all = self._button(actions, "启动全部", self.on_start_all, primary=True)
         self.btn_start_all.pack(side="left")
-        self.btn_stop_all = self._button(actions, "停止全部", self.on_stop_all)
+        self.btn_stop_all = self._button(actions, "停止全部", self.on_stop_all,
+                                         kind="danger")
         self.btn_stop_all.pack(side="left", padx=S(8))
 
         info = self._card(p, pady=(16, 0))
@@ -497,10 +615,8 @@ class App:
         self.ptz_proto = "onvif"
         self.ptz_tabs = {}
         for key, label in (("onvif", "ONVIF"), ("gb28181", "GB28181")):
-            btn = tk.Button(
-                seg, text=label, relief="flat", bd=0, bg="#f1f3f5", fg=TEXT,
-                activebackground="#e6e9ed", font=(FONT, 9), padx=S(18),
-                pady=S(5), cursor="hand2",
+            btn = FlatButton(
+                seg, label, kind="segment", padx=18, pady=5,
                 command=lambda k=key: self.set_ptz_proto(k))
             btn.pack(side="left", padx=(S(0), S(6)))
             self.ptz_tabs[key] = btn
@@ -524,19 +640,16 @@ class App:
         ]
         for idx, (label, dx, dy) in enumerate(cells):
             row, col = divmod(idx, 3)
-            btn = tk.Button(
-                pad, text=label, width=7, relief="flat", bd=0,
-                bg="#eef1f4" if label != "停止" else "#f3e9e9",
-                fg=TEXT if label != "停止" else "#a33a3a",
-                activebackground="#dfe4e9", cursor="hand2", font=(FONT, 9),
-                highlightthickness=1, highlightbackground=LINE, pady=S(6),
+            is_stop = label == "停止"
+            btn = FlatButton(
+                pad, label, width=7, font_size=9, pady=6,
+                kind="danger" if is_stop else "secondary",
+                command=self.stop_ptz_move if is_stop else None,
+                press_command=None if is_stop else (
+                    lambda x=dx, y=dy: self.ptz_move(x, y)),
+                release_command=None if is_stop else self.stop_ptz_move,
             )
             btn.grid(row=row, column=col, padx=S(3), pady=S(3))
-            if label == "停止":
-                btn.config(command=self.stop_ptz_move)
-            else:
-                btn.bind("<ButtonPress-1>", lambda e, x=dx, y=dy: self.ptz_move(x, y))
-                btn.bind("<ButtonRelease-1>", lambda e: self.stop_ptz_move())
 
         speed = tk.Frame(left, bg=CARD)
         speed.pack(side="bottom", fill="x", padx=S(16), pady=(S(4), S(14)))
@@ -556,14 +669,12 @@ class App:
         zoom = tk.Frame(right, bg=CARD)
         zoom.pack(fill="x", padx=S(16))
         for label, dz in (("放大", 1.0), ("缩小", -1.0)):
-            btn = tk.Button(
-                zoom, text=label, relief="flat", bd=0, bg="#eef1f4", fg=TEXT,
-                activebackground="#dfe4e9", cursor="hand2", font=(FONT, 9),
-                highlightthickness=1, highlightbackground=LINE, pady=S(5),
+            btn = FlatButton(
+                zoom, label, kind="secondary", pady=5,
+                press_command=lambda z=dz: self.ptz_zoom(z),
+                release_command=self.stop_ptz_move,
             )
             btn.pack(side="left", fill="x", expand=True, padx=(0, S(6)))
-            btn.bind("<ButtonPress-1>", lambda e, z=dz: self.ptz_zoom(z))
-            btn.bind("<ButtonRelease-1>", lambda e: self.stop_ptz_move())
 
         tk.Frame(right, bg=LINE, height=1).pack(fill="x", padx=S(16), pady=S(12))
         tk.Label(right, text="预置位", bg=CARD, fg=MUTED, font=(FONT, 8),
@@ -605,10 +716,7 @@ class App:
     def set_ptz_proto(self, key, stop=True):
         self.ptz_proto = key
         for name, btn in self.ptz_tabs.items():
-            active = name == key
-            btn.config(bg="#e8edf5" if active else "#f1f3f5",
-                       fg=ACCENT if active else TEXT,
-                       font=(FONT, 9, "bold" if active else "normal"))
+            btn.set_selected(name == key)
         if stop:
             self.stop_ptz_move()
         self._render_ptz_state()
@@ -844,7 +952,7 @@ class App:
         self.preview_on = True
         self.btn_preview.config(text="停止预览")
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
             "-rtsp_transport", "tcp", "-i", "rtsp://127.0.0.1:8554/live",
             "-an", "-vf", "scale=800:-2", "-r", "6",
             "-f", "image2pipe", "-vcodec", "png", "-",
@@ -1149,7 +1257,8 @@ class App:
             entry.insert(0, tmpl.format(ip="-"))
             entry.config(state="readonly")
             entry.pack(side="left", fill="x", expand=True, ipady=S(4))
-            self._button(row, "复制", lambda v=var: self.copy(v.get())).pack(side="left", padx=(S(8), S(0)))
+            self._button(row, "复制", lambda v=var: self.copy(v.get()),
+                         padx=10, pady=3).pack(side="left", padx=(S(8), S(0)))
             self.access_vars[key] = (var, entry, tmpl)
 
         gb = self._card(p, pady=(16, 0))
@@ -1214,10 +1323,9 @@ class App:
         seg.pack(fill="x", pady=(S(14), S(0)))
         self.cfg_tabs = {}
         for key, label in (("gb28181", "GB28181"), ("onvif", "ONVIF")):
-            btn = tk.Button(seg, text=label, relief="flat", bd=0, bg="#f1f3f5",
-                            fg=TEXT, activebackground="#e6e9ed",
-                            font=(FONT, 9), padx=S(16), pady=S(5), cursor="hand2",
-                            command=lambda k=key: self._load_config(k))
+            btn = FlatButton(
+                seg, label, kind="segment", padx=16, pady=5,
+                command=lambda k=key: self._load_config(k))
             btn.pack(side="left", padx=(S(0), S(6)))
             self.cfg_tabs[key] = btn
 
@@ -1249,10 +1357,7 @@ class App:
 
     def _load_config(self, which):
         for key, btn in self.cfg_tabs.items():
-            active = key == which
-            btn.config(bg="#e8edf5" if active else "#f1f3f5",
-                       fg=ACCENT if active else TEXT,
-                       font=(FONT, 9, "bold" if active else "normal"))
+            btn.set_selected(key == which)
         self.current_cfg = which
         for child in self.config_holder.winfo_children():
             child.destroy()
@@ -1347,10 +1452,9 @@ class App:
         bar.pack(fill="x", pady=(S(14), S(0)))
         self.log_tabs = {}
         for key, label in LOGS:
-            btn = tk.Button(bar, text=label, relief="flat", bd=0, bg="#f1f3f5",
-                            fg=TEXT, activebackground="#e6e9ed",
-                            font=(FONT, 9), padx=S(12), pady=S(5), cursor="hand2",
-                            command=lambda k=key: self.set_log(k))
+            btn = FlatButton(
+                bar, label, kind="segment", padx=12, pady=5,
+                command=lambda k=key: self.set_log(k))
             btn.pack(side="left", padx=(S(0), S(6)))
             self.log_tabs[key] = btn
 
@@ -1377,10 +1481,7 @@ class App:
         self.log_cache = ""
         self.log_seq = 0
         for key, btn in self.log_tabs.items():
-            active = key == name
-            btn.config(bg="#e8edf5" if active else "#f1f3f5",
-                       fg=ACCENT if active else TEXT,
-                       font=(FONT, 9, "bold" if active else "normal"))
+            btn.set_selected(key == name)
 
     def clear_log(self):
         self.log_cache = ""
@@ -1481,8 +1582,8 @@ class App:
             row["detail"].config(text=detail)
             if key not in self.row_busy:
                 row["btn"].config(text="停止" if on else "启动",
-                                  fg="#b33a3a" if on else TEXT,
                                   state="disabled" if self.busy else "normal")
+                row["btn"].set_kind("danger" if on else "secondary")
 
         for key, (var, entry, tmpl) in self.access_vars.items():
             text = tmpl.format(ip=ip)
@@ -1594,7 +1695,7 @@ class App:
         if not HAS_TRAY or Tray is None:
             return
         try:
-            icon = make_icon(os.path.join(ROOT, "assets", "icon.ico"))
+            icon = make_icon(os.path.join(ASSETS_DIR, "icon.ico"))
             self.tray = Tray(self, self.root, icon)
             self.tray.add()
             log("tray ready")
@@ -1679,7 +1780,63 @@ def selftest():
         print("status failed:", exc)
 
 
+def run_service(name):
+    """打包后由 exe 自调，在独立进程里运行单个协议服务。"""
+    if name == "onvif":
+        from onvif import onvif_server
+        onvif_server.main()
+        return True
+    if name == "gb28181":
+        from gb28181 import device
+        device.main()
+        return True
+    return False
+
+
+def start_all():
+    for name in ("rtsp", "onvif", "gb28181"):
+        try:
+            core.start_service(name)
+            core.log(f"[cli] start {name} ok")
+        except Exception as exc:  # noqa: BLE001
+            core.log(f"[cli] start {name} failed: {exc}")
+
+
+def stop_all():
+    for name in ("rtsp", "onvif", "gb28181"):
+        try:
+            core.stop_service(name)
+            core.log(f"[cli] stop {name} ok")
+        except Exception as exc:  # noqa: BLE001
+            core.log(f"[cli] stop {name} failed: {exc}")
+
+
 def main():
+    # 命令行兜底：供脚本和打包自检使用，不占界面入口
+    if "--start-all" in sys.argv:
+        start_all()
+        return
+    if "--stop-all" in sys.argv:
+        stop_all()
+        return
+
+    if "--service" in sys.argv:
+        idx = sys.argv.index("--service")
+        name = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
+        if not name:
+            print("--service 需要 onvif 或 gb28181", file=sys.stderr)
+            sys.exit(2)
+        try:
+            if run_service(name):
+                return
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"服务 {name} 启动失败: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(f"未知服务: {name}", file=sys.stderr)
+        sys.exit(2)
+
     if "--selftest" in sys.argv:
         selftest()
         return
