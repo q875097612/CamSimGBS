@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
 | 预览 | 本机 RTSP 实时画面，切走自动停流 |
 | 云台 | ONVIF / GB28181 方向、变倍、预置位，按协议独立控制 |
 | 链路 | 采集 / RTSP / ONVIF / GB28181 的实时上行、下行、连接与累计流量 |
-| 接入 | RTSP / ONVIF / 快照 / GB28181 地址，一键复制 |
+| 接入 | RTSP 主/辅码流、ONVIF、事件、快照、账号，一键复制 |
 | 配置 | ONVIF 与 GB28181 参数在线编辑，保存即写回 config |
 | 日志 | 四路日志切换，默认自动刷新 |
 
