@@ -205,6 +205,77 @@ class FlatButton(tk.Frame):
     configure = config
 
 
+def draw_nav_icon(canvas, name, color, size=None):
+    """侧栏矢量图标：16×16 线性绘制，颜色跟随传入色。"""
+    size = size or S(16)
+    canvas.delete("all")
+    k = size / 16.0
+    lw = max(1, int(round(S(1.4))))
+
+    def ln(*coords):
+        canvas.create_line(*[c * k for c in coords], fill=color, width=lw,
+                           capstyle="round", joinstyle="round")
+
+    def rect(x0, y0, x1, y1):
+        canvas.create_rectangle(x0 * k, y0 * k, x1 * k, y1 * k,
+                                outline=color, width=lw, fill="")
+
+    def box(x0, y0, x1, y1):
+        canvas.create_rectangle(x0 * k, y0 * k, x1 * k, y1 * k,
+                                outline=color, fill=color, width=0)
+
+    def circle(cx, cy, r):
+        canvas.create_oval((cx - r) * k, (cy - r) * k,
+                           (cx + r) * k, (cy + r) * k,
+                           outline=color, width=lw)
+
+    def dot(cx, cy, r):
+        canvas.create_oval((cx - r) * k, (cy - r) * k,
+                           (cx + r) * k, (cy + r) * k,
+                           outline=color, fill=color, width=0)
+
+    def poly(*coords, fill=""):
+        canvas.create_polygon(*[c * k for c in coords], outline=color,
+                              fill=fill, width=lw)
+
+    if name == "overview":
+        rect(2, 2, 7, 7)
+        rect(9, 2, 14, 7)
+        rect(2, 9, 7, 14)
+        rect(9, 9, 14, 14)
+    elif name == "preview":
+        rect(1.5, 3, 14.5, 11)
+        poly(6.5, 5.5, 6.5, 9, 10, 7.25, fill=color)
+        ln(8, 11, 8, 13.4)
+        ln(5.6, 13.8, 10.4, 13.8)
+    elif name == "ptz":
+        circle(8, 8, 3.1)
+        ln(8, 1.4, 8, 4)
+        ln(8, 12, 8, 14.6)
+        ln(1.4, 8, 4, 8)
+        ln(12, 8, 14.6, 8)
+    elif name == "traffic":
+        ln(1.5, 12.4, 5, 7.4, 8.5, 10, 14.5, 3.8)
+        dot(5, 7.4, 1.1)
+        dot(8.5, 10, 1.1)
+    elif name == "access":
+        rect(1.5, 4, 8, 12)
+        ln(8.5, 8, 14.2, 8)
+        poly(11.6, 5.8, 14.6, 8, 11.6, 10.2, fill=color)
+    elif name == "config":
+        ln(2, 4, 14, 4)
+        box(5, 2.6, 8, 5.4)
+        ln(2, 8, 14, 8)
+        box(9, 6.6, 12, 9.4)
+        ln(2, 12, 14, 12)
+        box(3, 10.6, 6, 13.4)
+    elif name == "logs":
+        rect(3.5, 1.5, 12.5, 14.5)
+        ln(6, 5, 10, 5)
+        ln(6, 8, 10, 8)
+        ln(6, 11, 9, 11)
+
+
 SERVICE_META = {
     "rtsp": ("RTSP", "实时视频流"),
     "onvif": ("ONVIF", "设备发现与取流"),
@@ -334,6 +405,12 @@ class App:
         self.traffic_hist = []
 
         root.title("CamSimGBS")
+        icon_path = os.path.join(ASSETS_DIR, "icon.ico")
+        if os.path.exists(icon_path):
+            try:
+                root.iconbitmap(default=icon_path)
+            except tk.TclError:
+                pass
         root.configure(bg=BG)
         root.geometry(f"{S(920)}x{S(640)}")
         root.minsize(S(820), S(560))
@@ -397,11 +474,13 @@ class App:
 
     def _build_sidebar(self):
         brand = tk.Frame(self.sidebar, bg=SIDEBAR)
-        brand.pack(fill="x", padx=S(16), pady=(S(18), S(22)))
+        brand.pack(fill="x", pady=(S(18), S(22)))
+        brow = tk.Frame(brand, bg=SIDEBAR)
+        brow.pack(anchor="center")
 
         size = S(22)
         k = size / 22.0
-        icon = tk.Canvas(brand, width=size, height=size, bg=SIDEBAR,
+        icon = tk.Canvas(brow, width=size, height=size, bg=SIDEBAR,
                          highlightthickness=0, bd=0)
         icon.pack(side="left")
         line = max(1, S(1.6))
@@ -411,9 +490,9 @@ class App:
         icon.create_oval(4 * k, 9 * k, 8 * k, 13 * k, outline=TEXT,
                          width=max(1, S(1.2)))
 
-        tk.Label(brand, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
+        tk.Label(brow, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
                  font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(S(8), S(0)))
-        tk.Label(brand, text="v1.0", bg=SIDEBAR, fg=MUTED,
+        tk.Label(brow, text="v1.0", bg=SIDEBAR, fg=MUTED,
                  font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)), pady=(S(3), S(0)))
 
         self.nav = {}
@@ -426,19 +505,27 @@ class App:
             ("config", "配置"),
             ("logs", "日志"),
         ]
+        # 菜单块在侧栏中垂直居中，左右留等宽边距，图标与文字左对齐
+        navbox = tk.Frame(self.sidebar, bg=SIDEBAR)
+        navbox.pack(expand=True, fill="x", padx=S(12))
         for name, label in nav_items:
-            item = tk.Frame(self.sidebar, bg=SIDEBAR)
+            item = tk.Frame(navbox, bg=SIDEBAR)
             item.pack(fill="x")
-            bar = tk.Frame(item, width=3, bg=SIDEBAR)
+            bar = tk.Frame(item, width=S(3), bg=SIDEBAR)
             bar.pack(side="left", fill="y")
+            icon = tk.Canvas(item, width=S(16), height=S(16), bg=SIDEBAR,
+                             highlightthickness=0, bd=0)
+            icon.pack(side="left", padx=(S(10), S(9)))
             lbl = tk.Label(item, text=label, bg=SIDEBAR, fg=TEXT, anchor="w",
-                           font=(FONT, 10), padx=S(14), pady=S(8), cursor="hand2")
-            lbl.pack(side="left", fill="x", expand=True)
-            for widget in (item, lbl):
+                           font=(FONT, 10), pady=S(8), cursor="hand2")
+            lbl.pack(side="left", fill="x", expand=True, padx=(S(0), S(12)))
+            draw_nav_icon(icon, name, TEXT, S(16))
+            for widget in (item, icon, lbl):
                 widget.bind("<Button-1>", lambda e, n=name: self.show_page(n))
                 widget.bind("<Enter>", lambda e, n=name: self._nav_hover(n, True))
                 widget.bind("<Leave>", lambda e, n=name: self._nav_hover(n, False))
-            self.nav[name] = {"frame": item, "bar": bar, "label": lbl}
+            self.nav[name] = {"frame": item, "bar": bar,
+                              "label": lbl, "icon": icon}
 
         footer = tk.Frame(self.sidebar, bg=SIDEBAR)
         footer.pack(side="bottom", fill="x", padx=S(16), pady=S(14))
@@ -453,8 +540,11 @@ class App:
         if name == self.page:
             return
         bg = SIDEBAR_HOVER if on else SIDEBAR
-        self.nav[name]["frame"].config(bg=bg)
-        self.nav[name]["label"].config(bg=bg)
+        item = self.nav[name]
+        item["frame"].config(bg=bg)
+        item["label"].config(bg=bg)
+        item["icon"].config(bg=bg)
+        draw_nav_icon(item["icon"], name, TEXT, S(16))
 
     def _nav_active(self, name):
         for key, item in self.nav.items():
@@ -463,6 +553,8 @@ class App:
             item["frame"].config(bg=bg)
             item["label"].config(bg=bg, fg=ACCENT if active else TEXT,
                                  font=(FONT, 10, "bold" if active else "normal"))
+            item["icon"].config(bg=bg)
+            draw_nav_icon(item["icon"], key, ACCENT if active else TEXT, S(16))
             item["bar"].config(bg=ACCENT if active else bg)
 
     def _build_pages(self):
