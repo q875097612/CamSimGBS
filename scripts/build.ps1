@@ -40,7 +40,8 @@ $release = Join-Path $root "release\CamSimGBS-$Version"
 Write-Host "  版本    : $Version"
 Write-Host "  目录    : $release"
 
-$backupConfig = Join-Path $root "build\config-backup-$Version"
+# 备份必须放在 build 之外，PyInstaller 构建前会清空 build
+$backupConfig = Join-Path $root "release\.config-backup-$Version"
 if (Test-Path $release) {
     if (-not $Force) {
         throw "release\CamSimGBS-$Version 已存在。为保护调试版本，请换版本号，或加 -Force 明确覆盖"
