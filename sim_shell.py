@@ -134,6 +134,7 @@ class FlatButton(tk.Frame):
         self._kind = kind
         self._font_size = font_size
         self._base_text = text
+        self._width = width
         self._loading = False
         self._spin_frames = []
         self._spin_index = 0
@@ -235,7 +236,7 @@ class FlatButton(tk.Frame):
         self._spin_index = 0
         if not self._spin_frames:
             self._spin_frames = load_spinner_frames(color, S(16))
-        self._label.config(cursor="arrow", fg=self._style["fg"])
+        self._label.config(cursor="arrow", fg=self._style["fg"], width=0)
         self._spin_tick()
 
     def _spin_tick(self):
@@ -261,7 +262,8 @@ class FlatButton(tk.Frame):
         self._label.config(
             cursor="hand2", text=self._display_text(self._base_text),
             image=self._icon_image or "",
-            compound="left" if self._icon_image else "none")
+            compound="left" if self._icon_image else "none",
+            width=self._width or 0)
 
 
 def draw_nav_icon(canvas, name, color, size=None):
