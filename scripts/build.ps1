@@ -1,18 +1,54 @@
 ﻿# 打包 CamSimGBS 为免安装目录
 #
-# 产物：dist\CamSimGBS\CamSimGBS.exe
-# 用法：powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+# 产物：release\CamSimGBS-<版本>\CamSimGBS.exe
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.1.1
+#
+# 版本号默认取 sim_shell.py 的 APP_VERSION。
+# 已存在的版本目录默认拒绝覆盖，只有显式 -Force 才会重建。
+
 param(
+    [string]$Version = "",
+    [switch]$Force,
     [switch]$SkipCheck
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root "dist\CamSimGBS"
 
 function Step($text) {
     Write-Host ""
     Write-Host "==> $text"
+}
+
+# ---------------------------------------------------------------- 版本号
+Step "确定版本"
+
+if (-not $Version) {
+    $m = Select-String -Path (Join-Path $root "sim_shell.py") `
+        -Pattern '^APP_VERSION = "([^"]+)"'
+    if (-not $m) { throw "sim_shell.py 里找不到 APP_VERSION" }
+    $Version = $m.Matches[0].Groups[1].Value
+}
+
+$parts = @($Version.Split("."))
+while ($parts.Count -lt 4) { $parts += "0" }
+$version4 = ($parts[0..3] -join ".")
+
+$release = Join-Path $root "release\CamSimGBS-$Version"
+Write-Host "  版本    : $Version"
+Write-Host "  目录    : $release"
+
+if (Test-Path $release) {
+    if (-not $Force) {
+        throw "release\CamSimGBS-$Version 已存在。为保护调试版本，请换版本号，或加 -Force 明确覆盖"
+    }
+    Step "覆盖旧版本"
+    Get-Process CamSimGBS -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process mediamtx -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 800
+    Remove-Item -Recurse -Force $release
 }
 
 # ---------------------------------------------------------------- 环境检查
@@ -31,7 +67,7 @@ if (-not $SkipCheck) {
     if ($LASTEXITCODE -ne 0) { throw "sim_shell.py 编译失败" }
 }
 
-# ---------------------------------------------------------------- 依赖二进制
+# ---------------------------------------------------------------- 外部依赖
 Step "检查外部依赖"
 
 $mediamtxDir = Join-Path $root "bin\mediamtx"
@@ -49,70 +85,102 @@ if (-not (Test-Path $ffmpeg)) {
     }
     New-Item -ItemType Directory -Force -Path $ffmpegDir | Out-Null
     Copy-Item $sysFfmpeg $ffmpeg -Force
-    Write-Host "从 PATH 复制 ffmpeg：$sysFfmpeg"
+    Write-Host "  从 PATH 复制 ffmpeg：$sysFfmpeg"
 }
 
-# ---------------------------------------------------------------- 清理
-Step "清理旧产物"
-# 关闭正在运行的旧版本，避免占用 dist 里的文件
-Get-Process CamSimGBS -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-Process mediamtx -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 800
+# ---------------------------------------------------------------- 构建目录
+Step "准备构建目录"
+$build = Join-Path $root "build"
+if (Test-Path $build) { Remove-Item -Recurse -Force $build }
+New-Item -ItemType Directory -Force -Path $build | Out-Null
 
-foreach ($path in @("build", "dist")) {
-    $full = Join-Path $root $path
-    if (Test-Path $full) {
-        try {
-            Remove-Item -Recurse -Force $full
-        } catch {
-            throw "无法删除 $full，请先关闭正在运行的 CamSimGBS，或把项目移出占用中的目录"
-        }
-    }
-}
+$infoPath = Join-Path $root "build_version_info.txt"
+$info = @"
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($($parts[0]), $($parts[1]), $($parts[2]), $($parts[3])),
+    prodvers=($($parts[0]), $($parts[1]), $($parts[2]), $($parts[3])),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '080404b0',
+          [StringStruct('CompanyName', 'CamSimGBS'),
+           StringStruct('FileDescription', 'CamSimGBS 三协议摄像头模拟器'),
+           StringStruct('FileVersion', '$version4'),
+           StringStruct('InternalName', 'CamSimGBS'),
+           StringStruct('OriginalFilename', 'CamSimGBS.exe'),
+           StringStruct('ProductName', 'CamSimGBS'),
+           StringStruct('ProductVersion', '$version4')])
+      ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"@
+[System.IO.File]::WriteAllText($infoPath, $info, (New-Object System.Text.UTF8Encoding($false)))
 
 # ---------------------------------------------------------------- 打包
 Step "PyInstaller 打包"
 Push-Location $root
 try {
     & $python -m PyInstaller "CamSimGBS.spec" --noconfirm --clean `
-        --distpath "dist" --workpath "build"
+        --distpath (Join-Path $build "dist") --workpath $build
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败" }
 } finally {
     Pop-Location
 }
 
-# ---------------------------------------------------------------- 外置文件
-Step "布置外置依赖与配置"
+# ---------------------------------------------------------------- 组装
+Step "组装发布目录"
 
-New-Item -ItemType Directory -Force -Path (Join-Path $dist "bin\mediamtx") | Out-Null
-Copy-Item (Join-Path $mediamtxDir "*") (Join-Path $dist "bin\mediamtx") -Recurse -Force
+New-Item -ItemType Directory -Force -Path (Split-Path $release) | Out-Null
+Move-Item (Join-Path $build "dist\CamSimGBS") $release
 
-New-Item -ItemType Directory -Force -Path (Join-Path $dist "bin\ffmpeg") | Out-Null
-Copy-Item $ffmpeg (Join-Path $dist "bin\ffmpeg") -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $release "bin\mediamtx") | Out-Null
+Copy-Item (Join-Path $mediamtxDir "*") (Join-Path $release "bin\mediamtx") -Recurse -Force
 
-$distConfig = Join-Path $dist "config"
-New-Item -ItemType Directory -Force -Path $distConfig | Out-Null
-Copy-Item (Join-Path $root "config\*.json") $distConfig -Force
-Copy-Item (Join-Path $root "config\mediamtx.yml") $distConfig -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $release "bin\ffmpeg") | Out-Null
+Copy-Item $ffmpeg (Join-Path $release "bin\ffmpeg") -Force
 
-New-Item -ItemType Directory -Force -Path (Join-Path $dist "logs") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $dist "runtime") | Out-Null
+$releaseConfig = Join-Path $release "config"
+New-Item -ItemType Directory -Force -Path $releaseConfig | Out-Null
+Copy-Item (Join-Path $root "config\*.json") $releaseConfig -Force
+Copy-Item (Join-Path $root "config\mediamtx.yml") $releaseConfig -Force
+
+New-Item -ItemType Directory -Force -Path (Join-Path $release "logs") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $release "runtime") | Out-Null
+
+$stamp = Get-Date -Format "yyyy-MM-dd HH:mm"
+$note = @"
+CamSimGBS $Version
+构建时间：$stamp
+
+这是固定调试版本。后续打包会生成新的版本目录，不会覆盖这里。
+"@
+[System.IO.File]::WriteAllText((Join-Path $release "VERSION.txt"), $note,
+    (New-Object System.Text.UTF8Encoding($true)))
 
 # ---------------------------------------------------------------- 自检
 Step "产物自检"
 
-$exe = Join-Path $dist "CamSimGBS.exe"
+$exe = Join-Path $release "CamSimGBS.exe"
 if (-not (Test-Path $exe)) { throw "未生成 $exe" }
 
-$size = (Get-ChildItem $dist -Recurse -File |
+$size = (Get-ChildItem $release -Recurse -File |
         Measure-Object -Property Length -Sum).Sum / 1MB
-$version = (Get-Item $exe).VersionInfo.FileVersion
 
 Write-Host ""
 Write-Host "完成" -ForegroundColor Green
-Write-Host "  目录    : $dist"
+Write-Host "  版本    : $Version"
+Write-Host "  目录    : $release"
 Write-Host "  程序    : CamSimGBS.exe"
-Write-Host "  版本    : $version"
 Write-Host ("  总大小  : {0:N0} MB" -f $size)
 Write-Host ""
-Write-Host "双击 CamSimGBS.exe 即可运行；配置、日志、运行状态都在该目录内。"
+Write-Host "该目录已固定，后续打包不会覆盖。"

@@ -52,7 +52,9 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(HERE, "assets", "icon.ico"),
-    version=os.path.join(HERE, "scripts", "version_info.txt"),
+    version=(os.path.join(HERE, "build_version_info.txt")
+             if os.path.exists(os.path.join(HERE, "build_version_info.txt"))
+             else os.path.join(HERE, "scripts", "version_info.txt")),
 )
 
 coll = COLLECT(

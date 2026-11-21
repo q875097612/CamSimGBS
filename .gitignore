@@ -11,6 +11,8 @@ bin/ffmpeg/
 # 打包产物
 build/
 dist/
+release/
+build_version_info.txt
 
 # Python
 __pycache__/

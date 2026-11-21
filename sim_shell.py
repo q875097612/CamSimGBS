@@ -87,6 +87,8 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
+APP_VERSION = "0.1.0"
+
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {
     "primary": {
@@ -492,7 +494,7 @@ class App:
 
         tk.Label(brow, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
                  font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(S(8), S(0)))
-        tk.Label(brow, text="v1.0", bg=SIDEBAR, fg=MUTED,
+        tk.Label(brow, text=f"v{APP_VERSION}", bg=SIDEBAR, fg=MUTED,
                  font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)), pady=(S(3), S(0)))
 
         self.nav = {}

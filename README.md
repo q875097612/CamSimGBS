@@ -219,14 +219,19 @@ ffmpeg -f dshow -list_devices true -i dummy
 生成免安装目录，目标机不需要装 Python。
 
 ```powershell
+# 按 sim_shell.py 里的 APP_VERSION 打包
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+
+# 指定版本
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Version 0.1.1
 ```
 
-产物在 `dist\CamSimGBS\`，双击 `CamSimGBS.exe` 运行：
+产物在 `release\CamSimGBS-<版本>\`，双击 `CamSimGBS.exe` 运行。**已存在的版本目录默认不覆盖**，需要重建时显式加 `-Force`，避免迭代版本冲掉用于联调的固定版本。
 
 ```
-dist\CamSimGBS\
+release\CamSimGBS-0.1.0\
 ├─ CamSimGBS.exe          客户端
+├─ VERSION.txt            版本与构建时间
 ├─ _internal\             Python 运行时与 Tk
 ├─ bin\
 │  ├─ mediamtx\           RTSP 服务
@@ -241,6 +246,8 @@ dist\CamSimGBS\
 - 安装 PyInstaller：`python -m pip install pyinstaller`
 - 准备好 `bin\mediamtx\mediamtx.exe`
 - `ffmpeg` 优先用 `bin\ffmpeg\ffmpeg.exe`，没有则从 PATH 复制一份
+
+版本号只有一个来源：`sim_shell.py` 的 `APP_VERSION`，exe 文件属性与侧栏显示都取自它。
 
 打包后 `sys.executable` 指向客户端自身，所以 ONVIF / GB28181 服务进程由 `CamSimGBS.exe --service onvif|gb28181` 自调启动；配置、日志、运行状态都写入 exe 所在目录，不会落到临时解包目录。
 
