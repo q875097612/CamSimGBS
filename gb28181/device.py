@@ -80,6 +80,9 @@ PASSWORD = DEV["password"]
 LOCAL_PORT = int(DEV.get("local_port", 15090))
 REGISTER_EXPIRE = int(DEV.get("register_expire", 3600))
 HEARTBEAT = int(DEV.get("heartbeat", 60))
+# wvp 只在心跳参数与库中默认值（60s/3 次）不同时，才把 BasicParam 里的
+# PositionCapability 写回设备；默认给 5 次以触发该更新。
+HEARTBEAT_COUNT = max(1, int(DEV.get("heartbeat_count", 5)))
 # 设备是否支持移动位置订阅（0/1），平台据此显示 positionCapability
 POSITION_CAPABILITY = 1 if int(DEV.get("position_capability", 1)) else 0
 LONGITUDE = DEV.get("longitude", 116.397128)
@@ -408,7 +411,7 @@ def on_config_download(sn, body=""):
         f"<DeviceID>{device_id}</DeviceID><Result>OK</Result>"
         "<BasicParam>"
         f"<HeartBeatInterval>{HEARTBEAT}</HeartBeatInterval>"
-        "<HeartBeatCount>3</HeartBeatCount>"
+        f"<HeartBeatCount>{HEARTBEAT_COUNT}</HeartBeatCount>"
         f"<PositionCapability>{POSITION_CAPABILITY}</PositionCapability>"
         "</BasicParam>"
         "</Response>"
@@ -838,7 +841,8 @@ def send_mobile_position():
     body = (
         XML_HEAD
         + f"<Notify><CmdType>MobilePosition</CmdType><SN>{sn}</SN>"
-        f"<DeviceID>{DEVICE_ID}</DeviceID>"
+        # 平台按通道编号查找通道，这里必须上报通道 ID 而不是设备 ID
+        f"<DeviceID>{CHANNEL_ID}</DeviceID>"
         f"<Time>{time.strftime('%Y-%m-%dT%H:%M:%S')}</Time>"
         f"<Longitude>{longitude:.6f}</Longitude>"
         f"<Latitude>{latitude:.6f}</Latitude>"
