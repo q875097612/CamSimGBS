@@ -476,11 +476,11 @@ class App:
 
     def _build_sidebar(self):
         brand = tk.Frame(self.sidebar, bg=SIDEBAR)
-        brand.pack(fill="x", pady=(S(18), S(22)))
+        brand.pack(fill="x", padx=(S(14), S(6)), pady=(S(18), S(22)))
         brow = tk.Frame(brand, bg=SIDEBAR)
-        brow.pack(anchor="center")
+        brow.pack(anchor="w")
 
-        size = S(22)
+        size = S(20)
         k = size / 22.0
         icon = tk.Canvas(brow, width=size, height=size, bg=SIDEBAR,
                          highlightthickness=0, bd=0)
@@ -493,9 +493,11 @@ class App:
                          width=max(1, S(1.2)))
 
         tk.Label(brow, text="CamSimGBS", bg=SIDEBAR, fg=TEXT,
-                 font=(FONT, 11, "bold"), anchor="w").pack(side="left", padx=(S(8), S(0)))
+                 font=(FONT, 10, "bold"), anchor="w").pack(
+            side="left", padx=(S(6), S(0)))
         tk.Label(brow, text=f"v{APP_VERSION}", bg=SIDEBAR, fg=MUTED,
-                 font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)), pady=(S(3), S(0)))
+                 font=(FONT, 8)).pack(side="left", padx=(S(4), S(0)),
+                                      pady=(S(2), S(0)))
 
         self.nav = {}
         nav_items = [
@@ -507,9 +509,9 @@ class App:
             ("config", "配置"),
             ("logs", "日志"),
         ]
-        # 菜单块在侧栏中垂直居中，左右留等宽边距，图标与文字左对齐
+        # 菜单铺满侧栏宽度，图标与文字左对齐，避免两侧大片空白
         navbox = tk.Frame(self.sidebar, bg=SIDEBAR)
-        navbox.pack(expand=True, fill="x", padx=S(12))
+        navbox.pack(fill="x")
         for name, label in nav_items:
             item = tk.Frame(navbox, bg=SIDEBAR)
             item.pack(fill="x")
@@ -517,10 +519,10 @@ class App:
             bar.pack(side="left", fill="y")
             icon = tk.Canvas(item, width=S(16), height=S(16), bg=SIDEBAR,
                              highlightthickness=0, bd=0)
-            icon.pack(side="left", padx=(S(10), S(9)))
+            icon.pack(side="left", padx=(S(11), S(9)))
             lbl = tk.Label(item, text=label, bg=SIDEBAR, fg=TEXT, anchor="w",
                            font=(FONT, 10), pady=S(8), cursor="hand2")
-            lbl.pack(side="left", fill="x", expand=True, padx=(S(0), S(12)))
+            lbl.pack(side="left", fill="x", expand=True)
             draw_nav_icon(icon, name, TEXT, S(16))
             for widget in (item, icon, lbl):
                 widget.bind("<Button-1>", lambda e, n=name: self.show_page(n))
@@ -543,19 +545,18 @@ class App:
             return
         bg = SIDEBAR_HOVER if on else SIDEBAR
         item = self.nav[name]
-        item["frame"].config(bg=bg)
-        item["label"].config(bg=bg)
-        item["icon"].config(bg=bg)
+        for key in ("frame", "label", "icon"):
+            item[key].config(bg=bg)
         draw_nav_icon(item["icon"], name, TEXT, S(16))
 
     def _nav_active(self, name):
         for key, item in self.nav.items():
             active = key == name
             bg = SIDEBAR_ACTIVE if active else SIDEBAR
-            item["frame"].config(bg=bg)
-            item["label"].config(bg=bg, fg=ACCENT if active else TEXT,
+            for part in ("frame", "label", "icon"):
+                item[part].config(bg=bg)
+            item["label"].config(fg=ACCENT if active else TEXT,
                                  font=(FONT, 10, "bold" if active else "normal"))
-            item["icon"].config(bg=bg)
             draw_nav_icon(item["icon"], key, ACCENT if active else TEXT, S(16))
             item["bar"].config(bg=ACCENT if active else bg)
 
