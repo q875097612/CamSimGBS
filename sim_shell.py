@@ -300,6 +300,7 @@ class SelectBox(tk.Frame):
             widget.bind("<Button-1>", self._popup)
             widget.bind("<Enter>", self._hover_on)
             widget.bind("<Leave>", self._hover_off)
+        self.bind("<Destroy>", lambda e: self._close_panel())
 
     def _draw_arrow(self, color=MUTED):
         self._arrow.delete("all")
