@@ -970,6 +970,19 @@ def handle_request(msg, addr):
         reply(addr, msg, 405, "Method Not Allowed")
 
 
+def save_reg_state(ok, reason=""):
+    """把注册状态写进 runtime，客户端据此显示真实的在线状态。"""
+    _write_runtime("gb_state.json", {
+        "registered": bool(ok),
+        "server": f"{SERVER_IP}:{SERVER_PORT}",
+        "device_id": DEVICE_ID,
+        "at": time.time(),
+        "expires": REGISTER_EXPIRE,
+        "reason": reason,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+
+
 def handle_response(msg):
     global registered
     start = msg["start"]
@@ -984,8 +997,12 @@ def handle_response(msg):
         if not registered:
             log("[SIP] 注册成功，设备在线")
         registered = True
+        save_reg_state(True)
     elif code >= 400:
         log(f"[SIP] 收到 {code}: {start}")
+        if "REGISTER" in cseq:
+            registered = False
+            save_reg_state(False, str(code))
 
 
 # --------------------------------------------------------------------------
@@ -1126,6 +1143,7 @@ def main():
 
     threading.Thread(target=control_worker, daemon=True).start()
     threading.Thread(target=traffic_worker, daemon=True).start()
+    save_reg_state(False, "starting")
     send_register()
 
     last_keepalive = 0.0
@@ -1172,4 +1190,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         stop_stream()
+        save_reg_state(False, "stopped")
         log("退出")

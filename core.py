@@ -421,6 +421,10 @@ def start_service(name):
             kill_port(15090, "UDP")
             time.sleep(0.3)
         if not udp_listening(15090):
+            write_runtime("gb_state.json", {
+                "registered": False, "reason": "starting",
+                "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            })
             spawn("gb28181", service_cmd("gb28181"))
     else:
         raise ValueError(name)
@@ -446,6 +450,10 @@ def stop_service(name):
         kill_port(8000)
     elif name == "gb28181":
         kill_port(15090, "UDP")
+        write_runtime("gb_state.json", {
+            "registered": False, "reason": "stopped",
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        })
     else:
         raise ValueError(name)
     log(f"[{name}] stopped")
@@ -506,15 +514,20 @@ def status(force=False):
     ch = gb_cfg.get("channel", {})
     media = gb_cfg.get("media", {})
 
+    gb_running = (udp_listening(15090)
+                  and tcp_open(15091, timeout=0.2))
+    # 注册状态由 GB 进程写入 runtime，带有效期，不再靠日志猜测
     registered = False
-    log_path = os.path.join(LOG_DIR, "gb28181.log")
-    if os.path.exists(log_path):
+    state = read_runtime("gb_state.json") or {}
+    if state and gb_running:
         try:
-            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                tail = f.readlines()[-200:]
-            registered = any("注册成功" in ln for ln in tail)
-        except OSError:
-            pass
+            at = float(state.get("at") or 0)
+            expires = float(state.get("expires") or 0)
+        except (TypeError, ValueError):
+            at = expires = 0.0
+        if state.get("registered") and not (
+                expires and at and now - at > expires):
+            registered = True
 
     data = {
         "ip": IP,
@@ -532,7 +545,7 @@ def status(force=False):
                 "url": f"http://{IP}:8000/onvif/device_service",
             },
             "gb28181": {
-                "running": udp_listening(15090) and tcp_open(15091, timeout=0.2),
+                "running": gb_running,
                 "registered": registered,
                 "local_port": dev.get("local_port", 15090),
                 "server": f"{server.get('ip', '')}:{server.get('port', '')}",

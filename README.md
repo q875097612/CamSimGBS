@@ -239,6 +239,8 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 
 `ConfigDownload` 返回 `BasicParam`（心跳间隔/次数、`PositionCapability`）。wvp 等平台在设备首次上线时通过该接口读取位置能力，仅靠 DeviceInfo 不够。
 
+概览页的「已注册」来自 GB 进程写入的 `runtime/gb_state.json`，带注册有效期：注册成功才为真，服务停止、注册失败或超过有效期立即变回未注册，不再靠日志推断。
+
 ### 摄像头 / 麦克风名称
 
 `scripts/01-rtsp.ps1` 顶部的 `$Camera` 和 `$Microphone` 默认值对应本机设备。换机器时用下面命令查名字：
