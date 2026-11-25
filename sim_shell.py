@@ -3134,20 +3134,44 @@ class App:
         seg = tk.Frame(p, bg=BG)
         seg.pack(fill="x", pady=(S(14), S(0)))
         self.cfg_tabs = {}
-        for key, label in (("gb28181", "GB28181"), ("onvif", "ONVIF"),
-                           ("recording", "录像"), ("network", "网络"),
-                           ("alarm", "报警")):
+        for key, label in (("capture", "采集"), ("gb28181", "GB28181"),
+                           ("onvif", "ONVIF"), ("recording", "录像"),
+                           ("network", "网络"), ("alarm", "报警")):
             btn = FlatButton(
                 seg, label, kind="segment", padx=16, pady=5,
                 command=lambda k=key: self._load_config(k))
             btn.pack(side="left", padx=(S(0), S(6)))
             self.cfg_tabs[key] = btn
 
+        # 采集设备独立标签：参数多、修改即时生效，单独给足高度和滚动，
+        # 不再固定在每个表单上方占位。
+        self.capture_area = tk.Frame(p, bg=BG)
+        cap_canvas = tk.Canvas(self.capture_area, bg=BG,
+                               highlightthickness=0, bd=0)
+        cap_scroll = tk.Scrollbar(
+            self.capture_area, orient="vertical", command=cap_canvas.yview,
+            width=S(10), relief="flat", bd=0, highlightthickness=0)
+        cap_canvas.configure(yscrollcommand=cap_scroll.set)
+        cap_scroll.pack(side="right", fill="y")
+        cap_canvas.pack(side="left", fill="both", expand=True)
+        self.capture_canvas = cap_canvas
+        capture_holder = tk.Frame(cap_canvas, bg=BG)
+        self._cap_window = cap_canvas.create_window(
+            (0, 0), window=capture_holder, anchor="nw")
+        capture_holder.bind(
+            "<Configure>",
+            lambda _e: cap_canvas.configure(scrollregion=cap_canvas.bbox("all")))
+        cap_canvas.bind(
+            "<Configure>",
+            lambda e: cap_canvas.itemconfigure(self._cap_window, width=e.width))
+        cap_canvas.bind("<Enter>", self._capture_wheel_on)
+        cap_canvas.bind("<Leave>", self._capture_wheel_off)
+
         # 采集设备（全局）：RTSP / ONVIF / GB28181 共用同一路采集。
-        # 只在涉及出流的标签里显示，录像/网络/报警不需要重复占位。
-        self.device_card = tk.Frame(p, bg=CARD, highlightbackground=LINE,
+        self.device_card = tk.Frame(capture_holder, bg=CARD,
+                                    highlightbackground=LINE,
                                     highlightthickness=1, bd=0)
-        self.device_card.pack(fill="x", pady=(S(10), S(0)))
+        self.device_card.pack(fill="x", pady=(S(2), S(0)))
         dev_inner = tk.Frame(self.device_card, bg=CARD)
         dev_inner.pack(fill="x", padx=S(12), pady=S(7))
         dev_top = tk.Frame(dev_inner, bg=CARD)
@@ -3176,6 +3200,27 @@ class App:
             font=(FONT, 8), anchor="w", justify="left")
         self.device_info.pack(fill="x", pady=(S(5), S(0)))
 
+        # GB28181 / ONVIF 标签顶部只保留一行采集摘要，点击进入采集标签
+        self.capture_summary = tk.Frame(p, bg=BG)
+        self.capture_summary_label = tk.Label(
+            self.capture_summary, text="", bg=BG, fg=MUTED,
+            font=(FONT, 8), anchor="w", justify="left")
+        self.capture_summary_label.pack(side="left", fill="x", expand=True)
+        FlatButton(self.capture_summary, "采集设置", kind="secondary",
+                   padx=10, pady=2, font_size=8,
+                   command=lambda: self._load_config("capture")).pack(
+            side="right")
+
+        # 底部按钮先占住空间：窗口高度不够时，避免被上方滚动区挤成一条线
+        bottom = tk.Frame(p, bg=BG)
+        bottom.pack(side="bottom", fill="x", pady=(S(6), S(0)))
+        self.bottom = bottom
+        self.btn_save = self._button(bottom, "保存配置", self.save_config,
+                                     primary=True, icon="save")
+        self.btn_save.pack(side="left")
+        self.cfg_hint = tk.Label(bottom, text="", bg=BG, fg=MUTED, font=(FONT, 8))
+        self.cfg_hint.pack(side="left", padx=S(12))
+
         # 参数区：按分类分组，内容超出时滚动
         wrap = tk.Frame(p, bg=BG)
         wrap.pack(fill="both", expand=True, pady=(S(8), S(0)))
@@ -3197,27 +3242,40 @@ class App:
         holder.grid_columnconfigure(0, weight=1, uniform="cfg")
         holder.grid_columnconfigure(1, weight=1, uniform="cfg")
         self.config_holder = holder
-
-        bottom = tk.Frame(p, bg=BG)
-        bottom.pack(fill="x", pady=(S(6), S(0)))
-        self.btn_save = self._button(bottom, "保存配置", self.save_config,
-                                     primary=True, icon="save")
-        self.btn_save.pack(side="left")
-        self.cfg_hint = tk.Label(bottom, text="", bg=BG, fg=MUTED, font=(FONT, 8))
-        self.cfg_hint.pack(side="left", padx=S(12))
         return page
 
+    def _capture_wheel_on(self, _event=None):
+        self.capture_canvas.bind_all("<MouseWheel>", self._capture_wheel)
+
+    def _capture_wheel_off(self, _event=None):
+        self.capture_canvas.unbind_all("<MouseWheel>")
+
+    def _capture_wheel(self, event):
+        self.capture_canvas.yview_scroll(int(-event.delta / 120), "units")
+
     def _sync_capture_card(self, which):
-        """采集设备只在涉及出流的标签显示，避免每个 tab 重复占位。"""
-        wrap = getattr(self, "config_wrap", None)
-        if wrap is None or not wrap.winfo_exists():
+        """切换采集标签与表单标签：采集设置独立一页，表单标签只留一行摘要。"""
+        capture = which == "capture"
+        if capture:
+            self.config_wrap.pack_forget()
+            self.capture_summary.pack_forget()
+            self.capture_area.pack(fill="both", expand=True,
+                                   pady=(S(8), S(0)))
+            self.btn_save.pack_forget()
+            self.cfg_hint.config(text="采集设置修改后立即生效")
             return
+        self.capture_area.pack_forget()
+        if not self.config_wrap.winfo_manager():
+            self.config_wrap.pack(fill="both", expand=True, pady=(S(8), S(0)))
         if which in ("gb28181", "onvif"):
-            if not self.device_card.winfo_ismapped():
-                self.device_card.pack(fill="x", pady=(S(10), S(0)),
-                                      before=wrap)
+            if not self.capture_summary.winfo_manager():
+                self.capture_summary.pack(fill="x", pady=(S(8), S(0)),
+                                          before=self.config_wrap)
         else:
-            self.device_card.pack_forget()
+            self.capture_summary.pack_forget()
+        if not self.btn_save.winfo_manager():
+            self.btn_save.pack(side="left")
+        self.cfg_hint.config(text="")
 
     def _cfg_stamp(self, which):
         """配置页是否需要重建：配置文件没变就复用现有控件。
@@ -3237,6 +3295,11 @@ class App:
             btn.set_selected(key == which)
         self.current_cfg = which
         self._sync_capture_card(which)
+        if which == "capture":
+            self.capture_info = core.read_runtime("capture.json") or {}
+            self._render_capture_panel()
+            self._update_device_info()
+            return
         if (not force and self._cfg_key == self._cfg_stamp(which)
                 and self.config_holder.winfo_children()):
             # 同一标签重复进入：只刷新采集状态，不销毁重建整页表单
@@ -3418,14 +3481,20 @@ class App:
         current_res = ""
         if ch.get("width") and ch.get("height"):
             current_res = f"{ch['width']}x{ch['height']}"
+        tk.Label(meta, text="分辨率", bg=CARD, fg=MUTED,
+                 font=(FONT, 7)).pack(side="left", padx=(S(0), S(3)))
         self._param_select(
             meta, self._res_options(current_res), current_res,
             lambda v, i=index: self._apply_channel_res(i, v))
+        tk.Label(meta, text="帧率", bg=CARD, fg=MUTED,
+                 font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
         self._param_select(
             meta, self._num_options(self.FPS_PRESETS, ch.get("fps"), "fps"),
             str(ch.get("fps") or ""),
             lambda v, i=index: self._apply_channel(
                 i, {"fps": self._num(v)}, "通道参数已更新"))
+        tk.Label(meta, text="码率", bg=CARD, fg=MUTED,
+                 font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
         self._param_select(
             meta, self._num_options(self.BITRATE_PRESETS, ch.get("bitrate"), "k"),
             str(ch.get("bitrate") or ""),
@@ -3442,6 +3511,9 @@ class App:
                 "true" if ch.get("audio") else "false",
                 lambda v, i=index: self._apply_channel(
                     i, {"audio": v == "true"}, "通道参数已更新"))
+        if index + 1 < total:
+            tk.Frame(self.chan_list, bg=LINE, height=S(1)).pack(
+                fill="x", pady=(S(7), S(0)))
 
     def _param_select(self, parent, options, value, command):
         SelectBox(parent, str(value or ""), options, width=9, font_size=8,
@@ -3746,6 +3818,8 @@ class App:
         channels = cap.get("channels")
         if not isinstance(channels, list) or not channels:
             self.device_info.config(text="尚未启动采集")
+            if hasattr(self, "capture_summary_label"):
+                self.capture_summary_label.config(text="采集：尚未启动")
             return
 
         cam = [c for c in channels if c.get("type") == "camera"]
@@ -3766,7 +3840,10 @@ class App:
                          f"@{first.get('fps', '')}")
         if first.get("encoder"):
             parts.append(self._encoder_label(first["encoder"]))
-        self.device_info.config(text="　·　".join(parts))
+        text = " · ".join(parts)
+        self.device_info.config(text=text)
+        if hasattr(self, "capture_summary_label"):
+            self.capture_summary_label.config(text="采集：" + text)
 
     @staticmethod
     def _encoder_label(name):
