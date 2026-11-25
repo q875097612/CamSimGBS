@@ -1868,6 +1868,9 @@ def start_service(name):
         if not tcp_open(8000):
             spawn("onvif", service_cmd("onvif"))
     elif name == "gb28181":
+        # 切换 NVR/IPC 形态后，旧进程可能还占着旧端口并继续注册，
+        # 平台会同时看到旧设备和新设备；启动前先清掉本安装的所有 GB 进程。
+        _gb_stop_all()
         # 真实设备的采集和 SIP 栈是一体的，点播必须有视频源
         if not (tcp_open(8554) and mediamtx_ready()):
             log("[gb28181] 采集服务未运行，先启动 RTSP")
@@ -2290,6 +2293,7 @@ def traffic(force=False):
     onvif_up = _rate("onvif_tx", onvif_tx, prev, elapsed)
     onvif_down = _rate("onvif_rx", onvif_rx, prev, elapsed)
 
+    gb_cfg = load_json("gb28181.json", {}) or {}
     gb_slots = gb_device_slots(gb_cfg)
     gb = _first_runtime(gb_slots, "traffic") or {}
     gb_tx = gb_rx = 0
@@ -2348,7 +2352,7 @@ def traffic(force=False):
             "key": "gb28181",
             "name": "GB28181",
             "route": "SIP + PS/RTP",
-            "running": gb_alive(),
+            "running": gb_alive(gb_cfg),
             "active": gb_up > 0 or gb_down > 0,
             "up_bps": gb_up,
             "down_bps": gb_down,

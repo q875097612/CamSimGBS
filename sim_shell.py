@@ -3567,6 +3567,54 @@ class App:
             return
         self._restart_capture()
 
+    def _gb_new_item(self, gb, index):
+        """构造一条国标目录通道，ID 按基础通道号递增。"""
+        channel = gb.get("channel") or {}
+        items = channel.get("items") or []
+        device = gb.get("device") or {}
+        # 新通道继承通道 1 的厂商/型号/位置，名称按序号追加
+        base = dict(items[0]) if items else {}
+        base_id = str(channel.get("id") or "")
+        if base_id and len(base_id) >= 4:
+            prefix, tail = base_id[:-4], base_id[-4:]
+            try:
+                start = int(tail)
+            except ValueError:
+                start = 1
+            cid = f"{prefix}{start + index:04d}"
+        else:
+            cid = base_id
+        name = str(base.get("name") or device.get("name") or "USB Camera")
+        head, sep, tail = name.rpartition(" ")
+        if sep and tail.isdigit():
+            name = head
+        return {
+            "id": cid,
+            "name": f"{name} {index + 1}",
+            "manufacturer": (base.get("manufacturer")
+                             or device.get("manufacturer") or "USB"),
+            "model": base.get("model") or device.get("model") or "",
+            "address": base.get("address") or "",
+            "longitude": base.get("longitude", device.get("longitude", 0)),
+            "latitude": base.get("latitude", device.get("latitude", 0)),
+        }
+
+    def _sync_gb_channel_items(self, index=None):
+        """采集通道增删后同步国标目录，避免目录残留无源通道或少一条。"""
+        count = max(1, len(core.source_channels()))
+        gb = core.load_json("gb28181.json", {}) or {}
+        channel = gb.setdefault("channel", {})
+        items = list(channel.get("items") or [])
+        if index is not None and 0 <= index < len(items):
+            items.pop(index)
+        while len(items) < count:
+            items.append(self._gb_new_item(gb, len(items)))
+        channel["items"] = items[:count]
+        try:
+            core.save_json("gb28181.json", gb)
+        except OSError as exc:
+            log(f"[config] 同步国标通道表失败：{exc}")
+
     def _add_channel(self):
         """新增通道继承通道 1 的通道级参数，摄像头被占用时默认图片。"""
         cfg = core.load_json("onvif.json", {}) or {}
@@ -3581,6 +3629,7 @@ class App:
         cfg["source"] = {"channels": channels}
         if not self._save_capture_config(cfg, f"已添加通道 {len(channels)}"):
             return
+        self._sync_gb_channel_items()
         self._render_capture_panel()
         self._restart_capture()
 
@@ -3593,6 +3642,7 @@ class App:
         cfg["source"] = {"channels": channels}
         if not self._save_capture_config(cfg, "通道已删除"):
             return
+        self._sync_gb_channel_items(index)
         self._render_capture_panel()
         self._restart_capture()
 

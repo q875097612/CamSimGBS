@@ -217,10 +217,18 @@ def _media_channels():
 
 
 def _global_channel_count():
-    """整机通道数：模拟源路数优先，其次报警配置，最后跟随品牌画像。"""
+    """整机通道数。
+
+    channel.items 是设备声明的通道表，NVR 的通道数应固定为表里的条数
+    （没接摄像头也保留这条通道）；表比实际采集少时再按采集路数补足。
+    这样删过采集通道但通道表没同步时，平台仍能看到完整通道列表。
+    """
     media = _media_channels()
-    if media:
-        return media
+    items = (CH or {}).get("items") or []
+    count = len(items) if isinstance(items, list) else 0
+    count = max(count, media or 0)
+    if count:
+        return max(1, min(64, count))
     prof = _profile()
     try:
         count = int(ALARM_CFG.get("channels") or 0)
@@ -236,16 +244,9 @@ def channel_count():
     return 1 if IPC_MODE else _global_channel_count()
 
 
-def _global_channel_ids():
-    """整机通道号：配置里的通道表优先，否则在基础通道号上按末四位递增。"""
-    count = _global_channel_count()
-    items = (CH or {}).get("items") or []
-    if isinstance(items, list) and len(items) >= count:
-        ids = [str((item or {}).get("id") or "").strip()
-               for item in items[:count]]
-        if all(ids):
-            return ids
-    if count == 1:
+def _default_channel_ids(count):
+    """基础通道号按末四位递增。"""
+    if count <= 1:
         return [BASE_CHANNEL_ID]
     prefix = BASE_CHANNEL_ID[:-4]
     try:
@@ -253,6 +254,19 @@ def _global_channel_ids():
     except ValueError:
         base = 1
     return [f"{prefix}{base + i:04d}" for i in range(count)]
+
+
+def _global_channel_ids():
+    """整机通道号：通道表里的 ID 优先，缺的位置按基础通道号递增补足。"""
+    count = _global_channel_count()
+    ids = _default_channel_ids(count)
+    items = (CH or {}).get("items") or []
+    if isinstance(items, list):
+        for index, item in enumerate(items[:count]):
+            cid = str((item or {}).get("id") or "").strip()
+            if cid:
+                ids[index] = cid
+    return ids
 
 
 def channel_ids():
