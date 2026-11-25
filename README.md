@@ -6,13 +6,13 @@
 
 ```
                          ┌── RTSP ──────→ rtsp://<IP>:8554/live（主码流）
-USB Camera ── ffmpeg ──→ MediaMTX        rtsp://<IP>:8554/live_sub（子码流）
+USB Camera ── ffmpeg ──→ MediaMTX        rtsp://<IP>:8554/live_sub（子码流，可选）
   (MJPG 1080p30)         ├── ONVIF ─────→ http://<IP>:8000/onvif/device_service
                          │                 （SOAP + WS-Security + WS-Discovery）
                          └── GB28181 ───→ SIP 注册到上级平台，INVITE 时拉 RTSP → PS/RTP 推流
 ```
 
-只做一次采集，同一路信号编码出主、辅两路 H.264/H.265，三种协议共用。
+只做一次采集；默认只编码主码流，配置页打开「子码流」后同一路信号再编码一路辅流，三种协议共用。
 
 ## 目录
 
@@ -167,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 3. 用户名 `admin`、密码 `admin123`（在配置页可改）
 4. 保存后应能自动拉取主码流 `rtsp://<IP>:8554/live`
 
-设备返回两个 Profile：`MainStream`（1920×1080）与 `SubStream`（640×360），平台可用子码流验证主辅切换。
+设备默认只返回主码流 Profile `MainStream`（1920×1080）；在配置页打开「子码流」后会再返回 `SubStream`（640×360），平台可用它验证主辅切换。
 
 认证规则：
 
@@ -226,7 +226,7 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | `codec` | `h264` 或 `h265`；H.265 仅用于验证编码切换，国标 2016 平台建议保持 H.264 |
 | `encoder` | `auto` / `cpu` / `nvenc` / `qsv` / `amf` / `mf`，不可用时自动回退 CPU |
 | `source.channels[]` | 每通道来源（`camera` / `image` / `video`）与可选覆盖参数 `width/height/fps/bitrate/codec/encoder` |
-| `sub_stream.*` | 子码流开关与 `width/height/fps/bitrate`，对应 `live_sub` |
+| `sub_stream.*` | 子码流开关与 `width/height/fps/bitrate`，对应 `live_sub`；默认关闭，只推主码流 |
 | `audio.enabled` | 是否在 ONVIF Profile 中声明 AAC 音轨 |
 | `auth.enabled` | ONVIF 凭据校验总开关 |
 | `auth.username/password` | ONVIF 账号密码，默认 `admin` / `admin123` |
@@ -367,8 +367,11 @@ GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像�
 
 - 每格左上角的按钮选择要看的通道，「已用」标记提示该通道已在其他格显示；允许重复。
 - 切换分屏不重置已选通道，新增格子按顺序自动填通道，没有就留空。
-- 每格一个独立 ffmpeg，按格子尺寸缩放，帧率按 1/2 路 6fps、4 路 5fps、6/9 路 3fps 递减。
-- 切到其他页面自动停止全部拉流。
+- 每格按格子尺寸缩放，帧率按 1/2 路 6fps、4 路 5fps、6/9 路 3fps 递减；先降帧再缩放，避免对 25fps 的每一帧都做缩放。
+- 同一通道放在多个格子时共用一个解码进程，帧广播给各格，不会重复拉流。
+- 开启子码流时预览优先拉 `live_sub`，关闭时回退主码流 `live`。
+- 帧以 PPM 原始像素交给 Tk，主线程只做拷贝，不再解压 PNG。
+- 切到其他页面自动停止全部拉流，停止过程不阻塞界面。
 - 分屏与每格通道保存在 `config/ui.json`，下次打开还原。
 
 ### 采集守护与故障恢复
@@ -384,7 +387,7 @@ GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像�
 - GB28181 的「目录通道」跟随采集路数，每通道可单独设置 ID、名称、厂商、型号、安装地址，保存后重启 GB28181 生效；改通道名称后平台需要重新查询 Catalog。
 - 「网络」标签可选择设备对外使用的网卡地址（默认自动）。自动模式下 RTSP / ONVIF 取默认路由网卡，GB28181 取到平台的实际出网网卡；多网卡或 VPN 时两者可能不同，保存后需重启对应服务。
 - 帧率、码率使用预设档位，不需要手输；分辨率仍可自定义。
-- 认证、子码流、RTSP 认证关闭时，对应的账号密码 / 子码流参数自动隐藏。
+- 认证、子码流、RTSP 认证关闭时，对应的账号密码 / 子码流参数自动隐藏。子码流默认关闭，只推主码流；打开后才编码 `live_sub` 并在 ONVIF 中提供子 Profile。
 - 位置不再手填经纬度：点「地图选择」打开地图，可搜索地名、拖动/缩放地图、单击选点，确定后自动回填。底图为高德（GCJ-02），写入配置时自动转换为 WGS-84。
 
 查看本机设备名：

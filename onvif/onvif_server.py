@@ -123,7 +123,7 @@ if CODEC not in ("h264", "h265"):
 
 # 子码流：ONVIF 第二个 Profile，对应 MediaMTX 的 live_sub
 _SUB = CFG.get("sub_stream") or {}
-SUB_ENABLED = bool(_SUB.get("enabled", True))
+SUB_ENABLED = bool(_SUB.get("enabled", False))
 SUB_WIDTH = int(_SUB.get("width", 640))
 SUB_HEIGHT = int(_SUB.get("height", 360))
 SUB_FPS = int(_SUB.get("fps", 15))

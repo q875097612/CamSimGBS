@@ -146,7 +146,7 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
-APP_VERSION = "0.2"
+APP_VERSION = "0.2.1"
 
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {
@@ -1387,15 +1387,196 @@ def save_preview_layout(layout, cells):
         pass
 
 
+def _take_ppm(buf):
+    """从字节流中切出一个完整 PPM 帧，交给 Tk 直接解析。
+
+    Tk 解码 PNG 在主线程，880x494 一帧要 28ms；PPM 是原始像素，
+    省掉解压，同样一帧约 8ms。
+    """
+    if not buf:
+        return None, buf
+    if not buf.startswith(b"P6"):
+        start = buf.find(b"P6")
+        if start < 0:
+            return None, b""
+        buf = buf[start:]
+    first = buf.find(b"\n")
+    if first < 0:
+        return None, buf
+    second = buf.find(b"\n", first + 1)
+    if second < 0:
+        return None, buf
+    third = buf.find(b"\n", second + 1)
+    if third < 0:
+        return None, buf
+    try:
+        width, height = (int(v) for v in buf[first + 1:second].split())
+    except ValueError:
+        return None, b""
+    size = third + 1 + width * height * 3
+    if len(buf) < size:
+        return None, buf
+    return buf[:size], buf[size:]
+
+
+def _reap_ffmpeg(proc):
+    """后台等 ffmpeg 退出，避免在 UI 线程里 wait 卡住界面。"""
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+class PreviewStream:
+    """一个通道的一次解码，同通道同尺寸的多个格子共享。
+
+    九宫格常把同一通道放进多个格子，每格单独拉流解码会成倍浪费 CPU；
+    共享后一个通道只解码一次，帧广播给所有格子。
+    """
+
+    def __init__(self, key, channel, width, height, fps, path):
+        self.key = key
+        self.channel = channel
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.path = path
+        self.proc = None
+        self.thread = None
+        self.subs = set()
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.last_frame = None
+        self.last_photo = None
+
+    def add(self):
+        q = queue.Queue(maxsize=2)
+        with self.lock:
+            self.subs.add(q)
+            need_start = self.thread is None and self.proc is None
+        if need_start:
+            self._start()
+        return q
+
+    def remove(self, q):
+        with self.lock:
+            self.subs.discard(q)
+            return not self.subs
+
+    def _start(self):
+        cmd = [
+            paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+            "-rtsp_transport", "tcp", "-i",
+            f"rtsp://127.0.0.1:8554/{self.path}",
+            "-an", "-vf",
+            # fps 必须在 scale 前：否则 25fps 的每帧都要缩放，最后才丢帧
+            f"fps={self.fps},"
+            f"scale={self.width}:{self.height}:"
+            "force_original_aspect_ratio=decrease,"
+            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2",
+            "-f", "image2pipe", "-vcodec", "ppm", "-",
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW)
+        except OSError:
+            self.proc = None
+            return
+        self.thread = threading.Thread(target=self._reader, daemon=True)
+        self.thread.start()
+
+    def _reader(self):
+        proc = self.proc
+        buf = b""
+        while not self.stopping.is_set() and proc.poll() is None:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > 4 * 1024 * 1024:
+                buf = buf[-1024 * 1024:]
+            while True:
+                frame, buf = _take_ppm(buf)
+                if frame is None:
+                    break
+                self._broadcast(frame)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        self.proc = None
+        self.thread = None
+        if not self.stopping.is_set():
+            self._broadcast(None)
+
+    def _broadcast(self, frame):
+        with self.lock:
+            subs = list(self.subs)
+        for q in subs:
+            try:
+                q.put_nowait(frame)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(frame)
+                except queue.Full:
+                    pass
+
+    def close(self):
+        self.stopping.set()
+        proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                return
+            threading.Thread(target=_reap_ffmpeg, args=(proc,),
+                             daemon=True).start()
+
+
+class PreviewStreams:
+    """按（通道、尺寸、帧率、码流）复用解码进程。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = {}
+
+    def acquire(self, key, channel, width, height, fps, path):
+        with self.lock:
+            stream = self.items.get(key)
+            if stream is None:
+                stream = PreviewStream(key, channel, width, height, fps, path)
+                self.items[key] = stream
+            q = stream.add()
+        return stream, q
+
+    def release(self, stream, q):
+        if stream is None:
+            return
+        if not stream.remove(q):
+            return
+        with self.lock:
+            if self.items.get(stream.key) is stream:
+                del self.items[stream.key]
+        stream.close()
+
+
 class WallCell:
-    """监控墙的一格：独立 ffmpeg 解码，PNG 帧直接转 PhotoImage。"""
+    """监控墙的一格：从共享解码流取帧，PPM 直接转 PhotoImage。"""
 
     def __init__(self, app, parent, index):
         self.app = app
         self.index = index
         self.channel = 0
-        self.proc = None
-        self.q = queue.Queue(maxsize=2)
+        self.stream = None
+        self.q = None
         self.photo = None
         self._menu_widget = None
 
@@ -1458,80 +1639,48 @@ class WallCell:
             return
         w, h = PV_CELL_SIZE.get(self.app.pv_layout, (440, 248))
         fps = PV_FPS.get(self.app.pv_layout, 5)
-        main_path = core.capture_paths(self.channel - 1)[0]
-        cmd = [
-            paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-i",
-            f"rtsp://127.0.0.1:8554/{main_path}",
-            "-an", "-vf",
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
-            "-r", str(fps), "-f", "image2pipe", "-vcodec", "png", "-",
-        ]
-        try:
-            self.proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW)
-        except OSError as exc:
-            self.show_text(f"无法启动 ffmpeg\n{exc}")
-            return
+        main_path, sub_path = core.capture_paths(self.channel - 1)
+        # 子码流开启时预览优先用它；关闭时只有主码流可拉
+        path = sub_path if core.sub_stream_enabled() else main_path
+        key = (self.channel, w, h, fps, path)
+        self.stream, self.q = self.app.pv_streams.acquire(
+            key, self.channel, w, h, fps, path)
         self.view.config(image="", text="正在连接", fg="#767e88")
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self):
-        sig = b"\x89PNG\r\n\x1a\n"
-        buf = b""
-        proc = self.proc
-        while proc and proc.poll() is None:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            buf += chunk
-            if len(buf) > 4 * 1024 * 1024:
-                buf = buf[-1024 * 1024:]
-            while True:
-                start = buf.find(sig)
-                if start < 0:
-                    break
-                end = buf.find(b"IEND", start)
-                if end < 0:
-                    break
-                end += 12
-                frame = buf[start:end]
-                buf = buf[end:]
-                try:
-                    self.q.put_nowait(frame)
-                except queue.Full:
-                    try:
-                        self.q.get_nowait()
-                        self.q.put_nowait(frame)
-                    except queue.Empty:
-                        pass
 
     def pump(self):
+        q = self.q
+        if q is None:
+            return
         try:
-            frame = self.q.get_nowait()
+            frame = q.get_nowait()
         except queue.Empty:
             return
-        try:
-            photo = tk.PhotoImage(data=frame)
-        except tk.TclError:
+        if frame is None:
+            self.photo = None
+            self.view.config(image="", text="无信号", fg="#767e88")
             return
+        stream = self.stream
+        # 同一帧被多个格子订阅时只解码一次，其余复用同一个 PhotoImage
+        if stream is not None and stream.last_frame is frame \
+                and stream.last_photo is not None:
+            photo = stream.last_photo
+        else:
+            try:
+                photo = tk.PhotoImage(data=frame)
+            except tk.TclError:
+                return
+            if stream is not None:
+                stream.last_frame = frame
+                stream.last_photo = photo
         self.photo = photo
         self.view.config(image=photo, text="")
 
     def stop(self):
-        self.q = queue.Queue(maxsize=2)
-        proc, self.proc = self.proc, None
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        stream, q = self.stream, self.q
+        self.stream = None
+        self.q = None
+        if stream is not None:
+            self.app.pv_streams.release(stream, q)
 
     def show_idle(self):
         self.photo = None
@@ -1563,6 +1712,7 @@ class App:
         self.forms = {}
         self.form_data = {}
         self.form_dirty = {"gb28181": False, "onvif": False}
+        self._cfg_key = None
         self.device_lists = {"video": [], "audio": []}
         self.capture_info = {}
         self.proto_icons = {}
@@ -1580,6 +1730,7 @@ class App:
         self.preview_on = False
         self.pv_layout = 0
         self.pv_cells = []
+        self.pv_streams = PreviewStreams()
         self._pv_saved_cells = []
         self.minimized = False
 
@@ -1822,6 +1973,10 @@ class App:
             "config": self._page_config(),
             "logs": self._page_logs(),
         }
+        # 所有页面固定叠在内容区：切换只抬到最上层，不再 pack_forget/pack，
+        # 避免 Tk 每切换一次就重排并重画整页（表现为瞬间黑块）。
+        for page in self.pages.values():
+            page.place(x=0, y=0, relwidth=1, relheight=1)
 
     def show_page(self, name):
         if name not in self.pages:
@@ -1830,9 +1985,7 @@ class App:
             self.stop_preview()
         if self.page == "ptz" and name != "ptz":
             self.stop_ptz_move()
-        for page in self.pages.values():
-            page.pack_forget()
-        self.pages[name].pack(fill="both", expand=True)
+        self.pages[name].tkraise()
         self.page = name
         self._nav_active(name)
         if name == "preview":
@@ -3066,11 +3219,33 @@ class App:
         else:
             self.device_card.pack_forget()
 
-    def _load_config(self, which):
+    def _cfg_stamp(self, which):
+        """配置页是否需要重建：配置文件没变就复用现有控件。
+
+        采集状态单独刷新（_render_capture_panel），不参与这里的时间戳，
+        否则 capture.json 每次更新都会让整页表单重建。
+        """
+        try:
+            mtime = os.path.getmtime(
+                os.path.join(paths.CONFIG_DIR, f"{which}.json"))
+        except OSError:
+            mtime = 0
+        return (which, mtime)
+
+    def _load_config(self, which, force=False):
         for key, btn in self.cfg_tabs.items():
             btn.set_selected(key == which)
         self.current_cfg = which
         self._sync_capture_card(which)
+        if (not force and self._cfg_key == self._cfg_stamp(which)
+                and self.config_holder.winfo_children()):
+            # 同一标签重复进入：只刷新采集状态，不销毁重建整页表单
+            self.capture_info = core.read_runtime("capture.json") or {}
+            self._render_capture_panel()
+            self._update_device_info()
+            self.cfg_hint.config(text="")
+            return
+        self._cfg_key = self._cfg_stamp(which)
         # 旧面板控件随子控件一起销毁，清掉引用避免刷新时访问已销毁控件
         self.alarm_panel = None
         self.alarm_state_label = None
@@ -4340,16 +4515,24 @@ class App:
             self._render_log()
         self.root.after(400, self._tick)
 
+    @staticmethod
+    def _set_label(widget, text=None, fg=None):
+        """只有值变化时才 config，避免每 400ms 触发一次无谓重绘。"""
+        if text is not None and widget.cget("text") != text:
+            widget.config(text=text)
+        if fg is not None and widget.cget("fg") != fg:
+            widget.config(fg=fg)
+
     def _render_status(self):
         s = self.status
         if not s:
-            self.side_state.config(text="状态读取失败", fg=BAD)
-            self.side_ip.config(text="")
+            self._set_label(self.side_state, "状态读取失败", BAD)
+            self._set_label(self.side_ip, "")
             for key, row in self.svc_rows.items():
                 row["icon"].config(
                     image=self.proto_icons.get((key, False), ""))
-                row["state"].config(text="未知", fg=MUTED)
-                row["detail"].config(text="")
+                self._set_label(row["state"], "未知", MUTED)
+                self._set_label(row["detail"], "")
                 row["btn"].config(state="disabled", text="—")
             return
 
@@ -4366,24 +4549,25 @@ class App:
         else:
             state_text = " · ".join(
                 SERVICE_META[key][0] for key in active_keys) + " 运行中"
-        self.side_state.config(text=state_text,
-                               fg=OK if running == 3 else MUTED)
-        self.side_ip.config(text=ip)
+        self._set_label(self.side_state, state_text,
+                        OK if running == 3 else MUTED)
+        self._set_label(self.side_ip, ip)
         if running == 3 or not active_keys:
             title_text = "CamSimGBS"
         else:
             title_text = ("CamSimGBS — "
                           + " · ".join(SERVICE_META[key][0]
                                        for key in active_keys))
-        self.root.title(title_text)
+        if self.root.title() != title_text:
+            self.root.title(title_text)
         if self.tray:
             tip = f"CamSimGBS — {state_text}"
             if tip != self._last_tip:
                 self.tray.set_tip(tip)
                 self._last_tip = tip
-        self.info_ip.config(text=ip)
-        self.info_run.config(text=s.get("time", "-"))
-        self.info_ver.config(text="本地直连")
+        self._set_label(self.info_ip, ip)
+        self._set_label(self.info_run, s.get("time", "-"))
+        self._set_label(self.info_ver, "本地直连")
         if getattr(self, "current_cfg", None) == "alarm":
             self._refresh_alarm_state()
 
@@ -4425,8 +4609,8 @@ class App:
                 state_color = BAD
             else:
                 state_color = OK if on else MUTED
-            row["state"].config(text=text, fg=state_color)
-            row["detail"].config(text=detail)
+            self._set_label(row["state"], text, state_color)
+            self._set_label(row["detail"], detail)
             if key not in self.row_busy:
                 row["btn"].config(text="停止" if on else "启动",
                                   state="disabled" if self.busy else "normal")
@@ -4445,27 +4629,31 @@ class App:
         gb = services.get("gb28181") or {}
         total = int(gb.get("device_count") or 1)
         channels = gb.get("channels") or []
-        self.gb_items["server"].config(text=gb.get("server", "-"))
+        self._set_label(self.gb_items["server"], gb.get("server", "-"))
         if total > 1:
             ids = [c.get("device_id") or "" for c in channels]
-            self.gb_items["device"].config(text=f"{total} 台独立设备")
-            self.gb_items["channel"].config(
-                text="、".join(i[-4:] for i in ids))
+            self._set_label(self.gb_items["device"],
+                            f"{total} 台独立设备")
+            self._set_label(self.gb_items["channel"],
+                            "、".join(i[-4:] for i in ids))
         else:
-            self.gb_items["device"].config(text=gb.get("device_id", "-"))
-            self.gb_items["channel"].config(text=gb.get("channel_id", "-"))
-        self.gb_items["version"].config(
-            text=f"GB/T 28181-{gb.get('version', '2016')}")
+            self._set_label(self.gb_items["device"],
+                            gb.get("device_id", "-"))
+            self._set_label(self.gb_items["channel"],
+                            gb.get("channel_id", "-"))
+        self._set_label(self.gb_items["version"],
+                        f"GB/T 28181-{gb.get('version', '2016')}")
         if total > 1:
-            self.gb_summary.config(
-                text=f"已注册 {gb.get('registered_count', 0)}/{total}",
-                fg=OK if gb.get("registered") else MUTED)
+            self._set_label(
+                self.gb_summary,
+                f"已注册 {gb.get('registered_count', 0)}/{total}",
+                OK if gb.get("registered") else MUTED)
         else:
-            self.gb_summary.config(
-                text="已注册" if gb.get("registered")
+            self._set_label(
+                self.gb_summary,
+                "已注册" if gb.get("registered")
                 else ("运行中" if gb.get("running") else "未运行"),
-                fg=OK if gb.get("registered") else MUTED,
-            )
+                OK if gb.get("registered") else MUTED)
         self._render_ptz_state()
 
     def _render_log(self):

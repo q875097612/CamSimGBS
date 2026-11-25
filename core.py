@@ -946,6 +946,12 @@ def onvif_config():
     return load_json("onvif.json", {}) or {}
 
 
+def sub_stream_enabled(cfg=None):
+    """是否同时推送子码流；旧配置缺字段时按关闭处理。"""
+    cfg = cfg if cfg is not None else onvif_config()
+    return bool((cfg.get("sub_stream") or {}).get("enabled", False))
+
+
 def rtsp_auth_config():
     return onvif_config().get("rtsp_auth") or {}
 
@@ -1159,7 +1165,9 @@ def ffmpeg_cmd(profile=None, index=0, device=None):
         codec = "h264"
 
     sub = cfg.get("sub_stream") or {}
-    sub_on = bool(sub.get("enabled", True))
+    # 默认只推主码流：模拟多路时每路主+子就是双份编码，
+    # 子码流和平台确认要用时再在配置页打开。
+    sub_on = sub_stream_enabled(cfg)
     sw = int(sub.get("width", 640))
     sh = int(sub.get("height", 360))
     sfps = int(sub.get("fps", 15))
