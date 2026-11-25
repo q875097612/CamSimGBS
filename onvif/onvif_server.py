@@ -87,6 +87,51 @@ PTZ_SERVICE = f"{BASE}/onvif/ptz_service"
 EVENTS_SERVICE = f"{BASE}/onvif/events_service"
 EVENTS_SUB_SERVICE = f"{BASE}/onvif/events_service/subscription"
 
+# ONVIF 客户端可能通过 NAT、VPN 或反向代理访问本机，用网卡 IP 拼对外地址
+# 会让它拿着这个地址去连一个根本不通的 host。默认按请求的 Host 头生成，
+# 这样返回的地址一定是客户端刚刚访问成功的那个；public_host 显式配置优先，
+# 用于 Host 被代理改写或客户端不带 Host 的场景。
+_REQ = threading.local()
+_HOST_RE = re.compile(r"[A-Za-z0-9.\-:\[\]]{1,255}")
+
+
+def _public_parts():
+    """返回 (host, port)，用于拼 HTTP 对外地址。
+
+    显式 public_host 优先，其次按请求的 Host 头，最后回退网卡 IP。
+    """
+    raw = str(CFG.get("public_host") or "").strip()
+    if not raw:
+        raw = getattr(_REQ, "host", "") or ""
+    raw = raw.split("://", 1)[-1].rstrip("/")
+    if not raw:
+        return IP, str(HTTP_PORT)
+    if raw.startswith("["):  # [::1]:8000
+        host, _, rest = raw.partition("]")
+        return host + "]", rest.lstrip(":") or str(HTTP_PORT)
+    host, sep, port = raw.rpartition(":")
+    if sep and port.isdigit():
+        return host, port
+    return raw, str(HTTP_PORT)
+
+
+def _public_host():
+    host, port = _public_parts()
+    return f"{host}:{port}"
+
+
+def _rtsp_host():
+    """RTSP 端口固定 8554，只需请求 Host 里的主机部分。"""
+    return _public_parts()[0]
+
+
+def _public_base():
+    return f"http://{_public_host()}"
+
+
+def _service_url(name):
+    return f"{_public_base()}/onvif/{name}"
+
 RTSP_CFG = CFG.get("rtsp_url", "auto")
 RTSP_URL = f"rtsp://{IP}:8554/live" if RTSP_CFG in ("auto", "", None) else RTSP_CFG
 
@@ -243,11 +288,11 @@ def channel_profiles():
     return profiles
 
 
-def _profile_url(profile, sub=False):
+def _profile_url(profile, sub=False, host=None):
     """通道取流地址；显式配置的 RTSP 源只对第一路生效。"""
     if RTSP_CFG not in ("auto", "", None) and profile["index"] == 0:
         return SUB_RTSP_URL if sub else RTSP_URL
-    return _rtsp_url(profile["path_sub"] if sub else profile["path"])
+    return _rtsp_url(profile["path_sub"] if sub else profile["path"], host)
 
 
 def envelope(body: str) -> str:
@@ -303,7 +348,7 @@ def r_get_capabilities():
     return envelope(
         "<tds:GetCapabilitiesResponse><tds:Capabilities>"
         "<tt:Device>"
-        f"<tt:XAddr>{DEVICE_SERVICE}</tt:XAddr>"
+        f"<tt:XAddr>{_service_url('device_service')}</tt:XAddr>"
         "<tt:Network><tt:IPFilter>false</tt:IPFilter><tt:ZeroConfiguration>false</tt:ZeroConfiguration>"
         "<tt:IPVersion6>false</tt:IPVersion6><tt:DynDNS>false</tt:DynDNS></tt:Network>"
         "<tt:System><tt:DiscoveryResolve>true</tt:DiscoveryResolve><tt:DiscoveryBye>true</tt:DiscoveryBye>"
@@ -312,15 +357,15 @@ def r_get_capabilities():
         "<tt:SupportedVersions><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tt:SupportedVersions></tt:System>"
         "</tt:Device>"
         "<tt:Media>"
-        f"<tt:XAddr>{MEDIA_SERVICE}</tt:XAddr>"
+        f"<tt:XAddr>{_service_url('media_service')}</tt:XAddr>"
         "<tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP>"
         "<tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities>"
         "</tt:Media>"
         "<tt:PTZ>"
-        f"<tt:XAddr>{PTZ_SERVICE}</tt:XAddr>"
+        f"<tt:XAddr>{_service_url('ptz_service')}</tt:XAddr>"
         "</tt:PTZ>"
         "<tt:Events>"
-        f"<tt:XAddr>{EVENTS_SERVICE}</tt:XAddr>"
+        f"<tt:XAddr>{_service_url('events_service')}</tt:XAddr>"
         "<tt:WSSubscriptionPolicySupport>true</tt:WSSubscriptionPolicySupport>"
         "<tt:WSPullPointSupport>true</tt:WSPullPointSupport>"
         "<tt:WSPausableSubscriptionManagerInterfaceSupport>false"
@@ -334,16 +379,16 @@ def r_get_services():
     return envelope(
         "<tds:GetServicesResponse>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace>"
-        f"<tds:XAddr>{DEVICE_SERVICE}</tds:XAddr>"
+        f"<tds:XAddr>{_service_url('device_service')}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace>"
-        f"<tds:XAddr>{MEDIA_SERVICE}</tds:XAddr>"
+        f"<tds:XAddr>{_service_url('media_service')}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace>"
-        f"<tds:XAddr>{PTZ_SERVICE}</tds:XAddr>"
+        f"<tds:XAddr>{_service_url('ptz_service')}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "<tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>"
-        f"<tds:XAddr>{EVENTS_SERVICE}</tds:XAddr>"
+        f"<tds:XAddr>{_service_url('events_service')}</tds:XAddr>"
         "<tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
         "</tds:GetServicesResponse>"
     )
@@ -556,13 +601,14 @@ def r_get_profiles():
 
 def r_get_stream_uri(body=""):
     token = _text(body, "ProfileToken") or PROFILE_TOKEN
-    url = RTSP_URL
+    url = (RTSP_URL if RTSP_CFG not in ("auto", "", None)
+           else _rtsp_url("live", _rtsp_host()))
     for profile in channel_profiles():
         if token == profile["profile"]:
-            url = _profile_url(profile)
+            url = _profile_url(profile, host=_rtsp_host())
             break
         if token == profile["sub"]:
-            url = _profile_url(profile, sub=True)
+            url = _profile_url(profile, sub=True, host=_rtsp_host())
             break
     return envelope(
         "<trt:GetStreamUriResponse><trt:MediaUri>"
@@ -577,7 +623,7 @@ def r_get_stream_uri(body=""):
 def r_get_snapshot_uri(body=""):
     return envelope(
         "<trt:GetSnapshotUriResponse><trt:MediaUri>"
-        f"<tt:Uri>{BASE}/snapshot.jpg</tt:Uri>"
+        f"<tt:Uri>{_public_base()}/snapshot.jpg</tt:Uri>"
         "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
         "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
         "<tt:Timeout>PT0S</tt:Timeout>"
@@ -1196,7 +1242,7 @@ def r_events_create_pull_point_subscription(body=""):
     return envelope(
         f"<tev:CreatePullPointSubscriptionResponse {EVENTS_NS}>"
         "<tev:SubscriptionReference>"
-        f"<wsa:Address>{EVENTS_SUB_SERVICE}</wsa:Address>"
+        f"<wsa:Address>{_service_url('events_service/subscription')}</wsa:Address>"
         "</tev:SubscriptionReference>"
         f"<wsnt:CurrentTime>{now}</wsnt:CurrentTime>"
         f"<wsnt:TerminationTime>{end}</wsnt:TerminationTime>"
@@ -1405,6 +1451,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length).decode("utf-8", "ignore") if length else ""
 
     def do_POST(self):  # noqa: N802
+        # 记下客户端实际访问用的地址，GetCapabilities/GetStreamUri 按它拼对外 URL
+        host = (self.headers.get("Host") or "").strip()
+        _REQ.host = host if _HOST_RE.fullmatch(host) else ""
         body = self._read_body()
         _traffic_add(rx=len(body), request=True)
         action = (self.headers.get("SOAPAction") or "").strip('"')

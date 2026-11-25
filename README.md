@@ -219,6 +219,7 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | 字段 | 说明 |
 |---|---|
 | `http_port` | ONVIF HTTP 端口，默认 8000 |
+| `public_host` | ONVIF 对外地址，格式 `host:port` 或 `http://host:port`；留空按客户端请求的 Host 头生成 |
 | `rtsp_url` | `auto` 表示自动用 `rtsp://<本机IP>:8554/live` |
 | `width/height/fps/bitrate` | 主码流参数，需与实际流一致；实际设备不支持时自动降级 |
 | `camera` | 采集摄像头名，`auto` 自动识别本机设备（USB/内置/虚拟/无线），留空同 `auto` |
@@ -233,6 +234,10 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | `auth.require` | `true` 时，非设备信息类请求必须带凭据 |
 | `rtsp_auth.enabled` | RTSP 取流认证开关，开启后 MediaMTX 要求读写账号 |
 | `rtsp_auth.username/password` | RTSP 账号密码，开启后 ONVIF 返回带凭据的取流地址 |
+
+ONVIF 的 `GetCapabilities` / `GetServices` / `GetStreamUri` / `GetSnapshotUri` / 事件订阅地址，默认按客户端本次请求的 `Host` 头拼，不写死网卡 IP。平台经 NAT、WireGuard 或其他非直连网段访问时，拿到的地址就是它刚访问成功的那个，不会出现「返回 192.168.x.x、平台连不上」的问题。`GetStreamUri` 只取 Host 里的主机部分，RTSP 端口固定 8554。WS-Discovery 的 `XAddrs` 仍用本机网卡 IP，因为组播发现只在本网段有效。
+
+如果客户端不带 `Host`、或经过会改写 Host 的反向代理，可在配置页 ONVIF「设备信息 → 对外地址」填写 `10.88.0.3:8000`（也接受 `http://10.88.0.3:8000`），该值优先于请求头。
 
 ### config/gb28181.json
 

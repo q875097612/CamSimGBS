@@ -146,7 +146,7 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {
@@ -1028,6 +1028,7 @@ ONVIF_GROUPS = [
         _field("固件", "device.firmware", "text"),
         _field("序列号", "device.serial", "text"),
         _field("HTTP 端口", "http_port", "int"),
+        _field("对外地址", "public_host", "text"),
         _field("RTSP 源", "rtsp_url", "text"),
     ]),
     ("视频编码", [
