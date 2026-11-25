@@ -60,6 +60,14 @@ def detect_ip():
     """取到外部路由所用的本机 IP"""
     if CFG.get("bind_ip"):
         return CFG["bind_ip"]
+    try:
+        with open(os.path.join(paths.CONFIG_DIR, "network.json"),
+                  "r", encoding="utf-8-sig") as f:
+            ip = str((json.load(f) or {}).get("ip") or "").strip()
+        if ip and ip.lower() != "auto":
+            return ip
+    except (OSError, ValueError):
+        pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -82,10 +90,31 @@ EVENTS_SUB_SERVICE = f"{BASE}/onvif/events_service/subscription"
 RTSP_CFG = CFG.get("rtsp_url", "auto")
 RTSP_URL = f"rtsp://{IP}:8554/live" if RTSP_CFG in ("auto", "", None) else RTSP_CFG
 
+def _capture_geometry():
+    """采集端降级后（设备默认分辨率）以 runtime 记录为准。"""
+    try:
+        with open(os.path.join(RUNTIME_DIR, "capture.json"),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    try:
+        return (int(data["width"]), int(data["height"]),
+                bool(data.get("audio")))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 WIDTH = int(CFG.get("width", 1920))
 HEIGHT = int(CFG.get("height", 1080))
 FPS = int(CFG.get("fps", 30))
 BITRATE = int(CFG.get("bitrate", 3000))
+
+# 采集设备不支持配置分辨率、或没有麦克风时，采集端会把实际参数写进
+# runtime/capture.json，ONVIF 这里跟随，避免声明与实际流不一致。
+_ACTUAL = _capture_geometry()
+if _ACTUAL:
+    WIDTH, HEIGHT = _ACTUAL[0], _ACTUAL[1]
 
 # 编码：h264 / h265，仅影响声明与 ffmpeg 出流
 CODEC = str(CFG.get("codec", "h264")).lower()
@@ -103,6 +132,9 @@ SUB_BITRATE = int(_SUB.get("bitrate", 800))
 # 音频：是否在 Profile 中声明 AAC 音轨
 _AUDIO = CFG.get("audio") or {}
 AUDIO_ENABLED = bool(_AUDIO.get("enabled", True))
+# 采集端没有可用麦克风时不再声明音轨
+if _ACTUAL and not _ACTUAL[2]:
+    AUDIO_ENABLED = False
 AUDIO_SAMPLE_RATE = int(_AUDIO.get("sample_rate", 44100))
 AUDIO_BITRATE = int(_AUDIO.get("bitrate", 64))
 
@@ -156,6 +188,66 @@ PTZ_PAN_TRANSLATION = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/Translation
 PTZ_ZOOM_SPACE = "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace"
 PTZ_ZOOM_VELOCITY = "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace"
 PTZ_ZOOM_TRANSLATION = "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace"
+
+ONVIF_MAX_CHANNELS = 8
+
+
+def channel_profiles():
+    """每通道一套 Profile / 编码配置 / 取流路径。"""
+    src = CFG.get("source") or {}
+    raw = src.get("channels")
+    if isinstance(raw, list):
+        entries = [item or {} for item in raw[:ONVIF_MAX_CHANNELS]]
+    else:
+        try:
+            count = max(1, min(ONVIF_MAX_CHANNELS, int(raw or 1)))
+        except (TypeError, ValueError):
+            count = 1
+        entries = [src] * count
+    if not entries:
+        entries = [src]
+
+    profiles = []
+    for index, entry in enumerate(entries):
+        n = index + 1
+        if index == 0:
+            tokens = {
+                "profile": PROFILE_TOKEN, "sub": PROFILE_SUB_TOKEN,
+                "vsc": VSC_TOKEN, "venc": VENC_TOKEN,
+                "venc_sub": VENC_SUB_TOKEN, "vsrc": VSRC_TOKEN,
+                "name": "MainStream", "name_sub": "SubStream",
+                "path": "live", "path_sub": "live_sub",
+            }
+        else:
+            tokens = {
+                "profile": f"Profile_Ch{n}", "sub": f"Profile_Ch{n}_Sub",
+                "vsc": f"VideoSourceConfig_Ch{n}",
+                "venc": f"VideoEncoderConfig_Ch{n}",
+                "venc_sub": f"VideoEncoderConfig_Ch{n}_Sub",
+                "vsrc": f"VideoSource_Ch{n}",
+                "name": f"Channel {n}", "name_sub": f"Channel {n} Sub",
+                "path": f"live_{n}", "path_sub": f"live_sub_{n}",
+            }
+        codec = str(entry.get("codec") or CODEC).lower()
+        if codec not in ("h264", "h265"):
+            codec = CODEC
+        tokens.update({
+            "index": index,
+            "width": int(entry.get("width") or WIDTH),
+            "height": int(entry.get("height") or HEIGHT),
+            "fps": int(entry.get("fps") or FPS),
+            "bitrate": int(entry.get("bitrate") or BITRATE),
+            "codec": codec,
+        })
+        profiles.append(tokens)
+    return profiles
+
+
+def _profile_url(profile, sub=False):
+    """通道取流地址；显式配置的 RTSP 源只对第一路生效。"""
+    if RTSP_CFG not in ("auto", "", None) and profile["index"] == 0:
+        return SUB_RTSP_URL if sub else RTSP_URL
+    return _rtsp_url(profile["path_sub"] if sub else profile["path"])
 
 
 def envelope(body: str) -> str:
@@ -272,27 +364,36 @@ def r_get_network_interfaces():
 
 
 def r_get_video_sources():
-    return envelope(
-        "<trt:GetVideoSourcesResponse>"
-        f'<trt:VideoSources token="{VSRC_TOKEN}">'
-        f"<tt:Framerate>{FPS}</tt:Framerate>"
-        f"<tt:Resolution><tt:Width>{WIDTH}</tt:Width><tt:Height>{HEIGHT}</tt:Height></tt:Resolution>"
-        "<tt:Imaging><tt:Brightness>50</tt:Brightness><tt:ColorSaturation>50</tt:ColorSaturation>"
-        "<tt:Contrast>50</tt:Contrast><tt:Sharpness>50</tt:Sharpness></tt:Imaging>"
-        "</trt:VideoSources></trt:GetVideoSourcesResponse>"
-    )
+    body = "<trt:GetVideoSourcesResponse>"
+    for profile in channel_profiles():
+        body += (
+            f'<trt:VideoSources token="{profile["vsrc"]}">'
+            f"<tt:Framerate>{profile['fps']}</tt:Framerate>"
+            f"<tt:Resolution><tt:Width>{profile['width']}</tt:Width>"
+            f"<tt:Height>{profile['height']}</tt:Height></tt:Resolution>"
+            "<tt:Imaging><tt:Brightness>50</tt:Brightness>"
+            "<tt:ColorSaturation>50</tt:ColorSaturation>"
+            "<tt:Contrast>50</tt:Contrast>"
+            "<tt:Sharpness>50</tt:Sharpness></tt:Imaging>"
+            "</trt:VideoSources>"
+        )
+    return envelope(body + "</trt:GetVideoSourcesResponse>")
 
 
 def r_get_video_source_configurations():
+    body = "<trt:GetVideoSourceConfigurationsResponse>"
+    for profile in channel_profiles():
+        body += (
+            f'<trt:Configurations token="{profile["vsc"]}">'
+            f"<tt:Name>VideoSourceConfig_{profile['index'] + 1}</tt:Name>"
+            f"<tt:UseCount>{2 if SUB_ENABLED else 1}</tt:UseCount>"
+            f"<tt:SourceToken>{profile['vsrc']}</tt:SourceToken>"
+            f'<tt:Bounds x="0" y="0" width="{profile["width"]}"'
+            f' height="{profile["height"]}"/>'
+            "</trt:Configurations>"
+        )
     return envelope(
-        "<trt:GetVideoSourceConfigurationsResponse>"
-        f'<trt:Configurations token="{VSC_TOKEN}">'
-        f"<tt:Name>VideoSourceConfig</tt:Name>"
-        f"<tt:UseCount>{2 if SUB_ENABLED else 1}</tt:UseCount>"
-        f"<tt:SourceToken>{VSRC_TOKEN}</tt:SourceToken>"
-        f'<tt:Bounds x="0" y="0" width="{WIDTH}" height="{HEIGHT}"/>'
-        "</trt:Configurations></trt:GetVideoSourceConfigurationsResponse>"
-    )
+        body + "</trt:GetVideoSourceConfigurationsResponse>")
 
 
 def _encoder_xml(token, name, width, height, fps, bitrate, codec=None):
@@ -349,33 +450,43 @@ def _audio_encoder_xml(token, name):
     )
 
 
+def _encoder_list(p):
+    return _encoder_xml(p["venc"], f"VideoEncoder_{p['name']}",
+                        p["width"], p["height"], p["fps"], p["bitrate"],
+                        p["codec"])
+
+
 def r_get_video_encoder_configurations():
-    body = (
-        "<trt:GetVideoEncoderConfigurationsResponse>"
-        + _encoder_xml(VENC_TOKEN, "VideoEncoderConfig",
-                       WIDTH, HEIGHT, FPS, BITRATE)
-    )
-    if SUB_ENABLED:
-        body += _encoder_xml(VENC_SUB_TOKEN, "VideoEncoderConfig_Sub",
-                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
+    body = "<trt:GetVideoEncoderConfigurationsResponse>"
+    for profile in channel_profiles():
+        body += _encoder_list(profile)
+        if SUB_ENABLED:
+            body += _encoder_xml(
+                profile["venc_sub"],
+                f"VideoEncoder_{profile['name']}_Sub",
+                SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE, profile["codec"])
     return envelope(body + "</trt:GetVideoEncoderConfigurationsResponse>")
 
 
-def _profile_xml(token, name, encoder_token, width, height, fps, bitrate):
+def _profile_xml(profile):
     xml = (
-        f'<trt:Profiles token="{token}" fixed="true">'
-        f"<tt:Name>{name}</tt:Name>"
-        f'<tt:VideoSourceConfiguration token="{VSC_TOKEN}">'
+        f'<trt:Profiles token="{profile["profile"]}" fixed="true">'
+        f"<tt:Name>{profile['name']}</tt:Name>"
+        f'<tt:VideoSourceConfiguration token="{profile["vsc"]}">'
         "<tt:Name>VideoSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
-        f"<tt:SourceToken>{VSRC_TOKEN}</tt:SourceToken>"
-        f'<tt:Bounds x="0" y="0" width="{WIDTH}" height="{HEIGHT}"/>'
+        f"<tt:SourceToken>{profile['vsrc']}</tt:SourceToken>"
+        f'<tt:Bounds x="0" y="0" width="{profile["width"]}"'
+        f' height="{profile["height"]}"/>'
         "</tt:VideoSourceConfiguration>"
-        + _encoder_xml(encoder_token, f"VideoEncoder_{name}",
-                       width, height, fps, bitrate).replace(
+        + _encoder_xml(profile["venc"],
+                       f"VideoEncoder_{profile['name']}",
+                       profile["width"], profile["height"],
+                       profile["fps"], profile["bitrate"],
+                       profile["codec"]).replace(
             "<trt:Configurations ", "<tt:VideoEncoderConfiguration ", 1
         ).replace("</trt:Configurations>", "</tt:VideoEncoderConfiguration>")
     )
-    if AUDIO_ENABLED:
+    if AUDIO_ENABLED and profile["index"] == 0:
         xml += (
             f'<tt:AudioSourceConfiguration token="{ASC_TOKEN}">'
             "<tt:Name>AudioSourceConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
@@ -393,41 +504,66 @@ def _profile_xml(token, name, encoder_token, width, height, fps, bitrate):
             "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
             "</tt:AudioEncoderConfiguration>"
         )
-    return xml + (
-        f'<tt:PTZConfiguration token="{PTZ_CONFIG_TOKEN}">'
-        "<tt:Name>PTZConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
-        f"<tt:NodeToken>{PTZ_NODE_TOKEN}</tt:NodeToken>"
-        f"<tt:DefaultAbsolutePantTiltPositionSpace>{PTZ_PAN_SPACE}</tt:DefaultAbsolutePantTiltPositionSpace>"
-        f"<tt:DefaultAbsoluteZoomPositionSpace>{PTZ_ZOOM_SPACE}</tt:DefaultAbsoluteZoomPositionSpace>"
-        f"<tt:DefaultRelativePanTiltTranslationSpace>{PTZ_PAN_TRANSLATION}</tt:DefaultRelativePanTiltTranslationSpace>"
-        f"<tt:DefaultRelativeZoomTranslationSpace>{PTZ_ZOOM_TRANSLATION}</tt:DefaultRelativeZoomTranslationSpace>"
-        f"<tt:DefaultContinuousPanTiltVelocitySpace>{PTZ_PAN_VELOCITY}</tt:DefaultContinuousPanTiltVelocitySpace>"
-        f"<tt:DefaultContinuousZoomVelocitySpace>{PTZ_ZOOM_VELOCITY}</tt:DefaultContinuousZoomVelocitySpace>"
-        "<tt:DefaultPTZSpeed>"
-        f'<tt:PanTilt x="0.5" y="0.5" space="{PTZ_PAN_VELOCITY}"/>'
-        f'<tt:Zoom x="0.5" space="{PTZ_ZOOM_VELOCITY}"/>'
-        "</tt:DefaultPTZSpeed>"
-        "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
-        "</tt:PTZConfiguration>"
-        "</trt:Profiles>"
+    if profile["index"] == 0:
+        xml += (
+            f'<tt:PTZConfiguration token="{PTZ_CONFIG_TOKEN}">'
+            "<tt:Name>PTZConfig</tt:Name><tt:UseCount>1</tt:UseCount>"
+            f"<tt:NodeToken>{PTZ_NODE_TOKEN}</tt:NodeToken>"
+            f"<tt:DefaultAbsolutePantTiltPositionSpace>{PTZ_PAN_SPACE}</tt:DefaultAbsolutePantTiltPositionSpace>"
+            f"<tt:DefaultAbsoluteZoomPositionSpace>{PTZ_ZOOM_SPACE}</tt:DefaultAbsoluteZoomPositionSpace>"
+            f"<tt:DefaultRelativePanTiltTranslationSpace>{PTZ_PAN_TRANSLATION}</tt:DefaultRelativePanTiltTranslationSpace>"
+            f"<tt:DefaultRelativeZoomTranslationSpace>{PTZ_ZOOM_TRANSLATION}</tt:DefaultRelativeZoomTranslationSpace>"
+            f"<tt:DefaultContinuousPanTiltVelocitySpace>{PTZ_PAN_VELOCITY}</tt:DefaultContinuousPanTiltVelocitySpace>"
+            f"<tt:DefaultContinuousZoomVelocitySpace>{PTZ_ZOOM_VELOCITY}</tt:DefaultContinuousZoomVelocitySpace>"
+            "<tt:DefaultPTZSpeed>"
+            f'<tt:PanTilt x="0.5" y="0.5" space="{PTZ_PAN_VELOCITY}"/>'
+            f'<tt:Zoom x="0.5" space="{PTZ_ZOOM_VELOCITY}"/>'
+            "</tt:DefaultPTZSpeed>"
+            "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
+            "</tt:PTZConfiguration>"
+        )
+    return xml + "</trt:Profiles>"
+
+
+def _profile_sub_xml(profile):
+    return (
+        f'<trt:Profiles token="{profile["sub"]}" fixed="true">'
+        f"<tt:Name>{profile['name_sub']}</tt:Name>"
+        f'<tt:VideoSourceConfiguration token="{profile["vsc"]}_Sub">'
+        "<tt:Name>VideoSourceConfig_Sub</tt:Name><tt:UseCount>1</tt:UseCount>"
+        f"<tt:SourceToken>{profile['vsrc']}</tt:SourceToken>"
+        f'<tt:Bounds x="0" y="0" width="{profile["width"]}"'
+        f' height="{profile["height"]}"/>'
+        "</tt:VideoSourceConfiguration>"
+        + _encoder_xml(profile["venc_sub"],
+                       f"VideoEncoder_{profile['name']}_Sub",
+                       SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE,
+                       profile["codec"]).replace(
+            "<trt:Configurations ", "<tt:VideoEncoderConfiguration ", 1
+        ).replace("</trt:Configurations>", "</tt:VideoEncoderConfiguration>")
+        + "</trt:Profiles>"
     )
 
 
 def r_get_profiles():
-    body = (
-        "<trt:GetProfilesResponse>"
-        + _profile_xml(PROFILE_TOKEN, "MainStream", VENC_TOKEN,
-                       WIDTH, HEIGHT, FPS, BITRATE)
-    )
-    if SUB_ENABLED:
-        body += _profile_xml(PROFILE_SUB_TOKEN, "SubStream", VENC_SUB_TOKEN,
-                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
+    body = "<trt:GetProfilesResponse>"
+    for profile in channel_profiles():
+        body += _profile_xml(profile)
+        if SUB_ENABLED:
+            body += _profile_sub_xml(profile)
     return envelope(body + "</trt:GetProfilesResponse>")
 
 
 def r_get_stream_uri(body=""):
     token = _text(body, "ProfileToken") or PROFILE_TOKEN
-    url = SUB_RTSP_URL if token == PROFILE_SUB_TOKEN else RTSP_URL
+    url = RTSP_URL
+    for profile in channel_profiles():
+        if token == profile["profile"]:
+            url = _profile_url(profile)
+            break
+        if token == profile["sub"]:
+            url = _profile_url(profile, sub=True)
+            break
     return envelope(
         "<trt:GetStreamUriResponse><trt:MediaUri>"
         f"<tt:Uri>{url}</tt:Uri>"
@@ -989,13 +1125,22 @@ def r_get_video_encoder_configuration_options(body=""):
 
 def r_get_video_encoder_configuration(body=""):
     token = _text(body, "ConfigurationToken")
-    if token == VENC_SUB_TOKEN:
-        inner = _encoder_xml(VENC_SUB_TOKEN, "VideoEncoderConfig_Sub",
-                             SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE)
-    else:
-        inner = _encoder_xml(VENC_TOKEN, "VideoEncoderConfig",
-                             WIDTH, HEIGHT, FPS, BITRATE)
-    inner = inner.replace("<trt:Configurations ", "<trt:Configuration ", 1)
+    inner = None
+    for profile in channel_profiles():
+        if token == profile["venc"]:
+            inner = _encoder_list(profile)
+            break
+        if token == profile["venc_sub"]:
+            inner = _encoder_xml(
+                profile["venc_sub"],
+                f"VideoEncoder_{profile['name']}_Sub",
+                SUB_WIDTH, SUB_HEIGHT, SUB_FPS, SUB_BITRATE,
+                profile["codec"])
+            break
+    if inner is None:
+        inner = _encoder_list(channel_profiles()[0])
+    inner = inner.replace("<trt:Configurations ",
+                          "<trt:Configuration ", 1)
     inner = inner.replace("</trt:Configurations>", "</trt:Configuration>")
     return envelope(
         "<trt:GetVideoEncoderConfigurationResponse>"

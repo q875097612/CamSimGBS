@@ -9,6 +9,18 @@ $root = Split-Path -Parent $PSScriptRoot
 $logs = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
+# python 不在 PATH 时退回 py 启动器（Windows 官方安装常只有 py.exe）
+$python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
+$pythonPrefix = @()
+if (-not $python) {
+    $py = (Get-Command py.exe -ErrorAction SilentlyContinue).Source
+    if (-not $py) {
+        throw "未找到 Python，请先安装 Python 3 并加入 PATH。"
+    }
+    $python = "py"
+    $pythonPrefix = @("-3")
+}
+
 function Is-Running($namePattern) {
     return [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like $namePattern })
@@ -45,8 +57,8 @@ if (-not (Get-Process ffmpeg -ErrorAction SilentlyContinue)) {
 # 3. ONVIF
 if (-not (Is-Running "*onvif_server.py*")) {
     Write-Host "[3/4] 启动 ONVIF 服务 :8000"
-    Start-Process -FilePath "python" `
-        -ArgumentList "-u onvif\onvif_server.py" `
+    Start-Process -FilePath $python `
+        -ArgumentList (@($pythonPrefix) + @("-u", "onvif\onvif_server.py")) `
         -WorkingDirectory $root -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logs "onvif.log") `
         -RedirectStandardError (Join-Path $logs "onvif.err.log")
@@ -59,8 +71,8 @@ if (-not (Is-Running "*onvif_server.py*")) {
 if ($WithGB28181) {
     if (-not (Is-Running "*gb28181\device.py*")) {
         Write-Host "[4/4] 启动 GB28181 设备端"
-        Start-Process -FilePath "python" `
-            -ArgumentList "-u gb28181\device.py" `
+        Start-Process -FilePath $python `
+            -ArgumentList (@($pythonPrefix) + @("-u", "gb28181\device.py")) `
             -WorkingDirectory $root -WindowStyle Hidden `
             -RedirectStandardOutput (Join-Path $logs "gb28181.out.log") `
             -RedirectStandardError (Join-Path $logs "gb28181.err.log")

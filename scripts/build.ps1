@@ -42,11 +42,22 @@ Write-Host "  目录    : $release"
 
 # 备份必须放在 build 之外，PyInstaller 构建前会清空 build
 $backupConfig = Join-Path $root "release\.config-backup-$Version"
+$backupRecords = Join-Path $root "release\.records-backup-$Version"
 if (Test-Path $release) {
     if (-not $Force) {
         throw "release\CamSimGBS-$Version 已存在。为保护调试版本，请换版本号，或加 -Force 明确覆盖"
     }
     Step "覆盖旧版本"
+    # 录像属于设备存储，覆盖版本不能丢
+    $oldRecords = Join-Path $release "runtime\records"
+    if (Test-Path $oldRecords) {
+        if (Test-Path $backupRecords) {
+            Remove-Item -Recurse -Force $backupRecords
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path $backupRecords) | Out-Null
+        Copy-Item $oldRecords $backupRecords -Recurse -Force
+        Write-Host "  已备份 $(@(Get-ChildItem $backupRecords -File).Count) 个录像分片"
+    }
     # 保留用户改过的配置，重建后再放回去
     $oldConfig = Join-Path $release "config"
     if (Test-Path $oldConfig) {
@@ -186,6 +197,13 @@ Copy-Item (Join-Path $root "config\mediamtx.yml") $releaseConfig -Force
 
 New-Item -ItemType Directory -Force -Path (Join-Path $release "logs") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $release "runtime") | Out-Null
+if (Test-Path $backupRecords) {
+    $recordDir = Join-Path $release "runtime\records"
+    New-Item -ItemType Directory -Force -Path $recordDir | Out-Null
+    Copy-Item (Join-Path $backupRecords "*") $recordDir -Recurse -Force
+    Remove-Item -Recurse -Force $backupRecords
+    Write-Host "  已恢复旧录像 $(@(Get-ChildItem $recordDir -File).Count) 个分片"
+}
 
 $stamp = Get-Date -Format "yyyy-MM-dd HH:mm"
 $note = @"

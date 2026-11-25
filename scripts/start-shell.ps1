@@ -4,7 +4,20 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
 $pyw = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
-if (-not $pyw) { $pyw = "pythonw" }
+
+# python 已安装但没进 PATH 时，从 py 启动器反查同目录的 pythonw
+if (-not $pyw) {
+    $py = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
+    if ($py) { $pyw = Join-Path (Split-Path $py) "pythonw.exe" }
+}
+if (-not $pyw -and (Get-Command py.exe -ErrorAction SilentlyContinue)) {
+    $pyExe = & py -3 -c "import sys; print(sys.executable)"
+    if ($pyExe) { $pyw = Join-Path (Split-Path $pyExe) "pythonw.exe" }
+}
+
+if (-not $pyw -or -not (Test-Path $pyw)) {
+    throw "未找到 Python。请安装 Python 3（含 tkinter）并加入 PATH。"
+}
 
 Start-Process -FilePath $pyw `
     -ArgumentList "`"$(Join-Path $root 'sim_shell.py')`"" `

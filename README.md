@@ -34,6 +34,7 @@ usb-camera-sim/
 ├─ onvif/onvif_server.py   ONVIF Profile S 设备端（含 PTZ）
 ├─ gb28181/
 │  ├─ device.py            GB28181 设备端（SIP + PS/RTP + 回放 + DeviceControl）
+│  ├─ transport.py         SIP 传输层（UDP / TCP，TCP 分帧与断线重连）
 │  └─ ptz.py               国标 PTZCmd 解析与云台状态机
 ├─ runtime/                运行期状态（云台位置、预置位、流量，自动生成）
 ├─ scripts/
@@ -82,12 +83,12 @@ powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
 
 | 页面 | 内容 |
 |---|---|
-| 概览 | 三协议状态、单行启停、全部启停、本机信息 |
+| 概览 | 三协议状态、单行启停、全部启停、本地录像、本机信息 |
 | 预览 | 本机 RTSP 实时画面，切走自动停流 |
 | 云台 | ONVIF / GB28181 方向、变倍、预置位，按协议独立控制 |
 | 链路 | 采集 / RTSP / ONVIF / GB28181 的实时上行、下行、连接与累计流量 |
 | 接入 | RTSP 主/辅码流、ONVIF、事件、快照、账号，一键复制 |
-| 配置 | ONVIF 与 GB28181 参数在线编辑，保存即写回 config |
+| 配置 | 参数按分类分组；GB28181 / ONVIF / 录像三个标签；摄像头等采集设备全局切换 |
 | 日志 | 四路日志切换，默认自动刷新 |
 
 窗口依赖 Python 标准库 `tkinter`，不需要额外安装。
@@ -97,6 +98,19 @@ powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
 - ONVIF：直接调用 `http://<IP>:8000/onvif/ptz_service`，支持方向、变倍、Absolute/Relative/ContinuousMove 和 16 个预置位。
 - GB28181：平台下发 `DeviceControl/PTZCmd` 与客户端本地控制口共用同一状态机；客户端通过 `127.0.0.1:15091` 控制。
 - 预置位和当前位置保存在 `runtime/`，重启服务后不丢。
+
+### 本地录像
+
+概览页「本地录像」可以手动开始/停止，模拟 NVR 本地存储：
+
+- ffmpeg 从 RTSP 分片录制，默认直接复制码流，存放在 `runtime/records/`（配置页可改为任意磁盘目录），内部为 MPEG-TS。
+- 平台用 `RecordInfo` 查询时返回实际存在的录像段；回放 `INVITE` 按 `u=` 或 `t=` 里的时间段读取对应文件，按 PS/RTP 推送。
+- 没有录像的时间段不会出现在列表里；查询跨多段时会合并相邻分片。
+- 容量上限、保留天数、磁盘满策略、最低剩余空间都会严格执行；低于最低剩余空间会停止录像。
+- 录像码率可选「跟随码流」或 1/2/3/4/8 Mbps（转码），转码会占用更多 CPU。
+- 停止 RTSP 或退出客户端会同时停止录像。
+- 「配置 → 录像」可调整：录像模式（手动 / 全天）、码流、分片时长、存储目录、容量、保留、满盘策略、码率、最低剩余。
+- 对应 `config/recording.json`：`mode`（`manual` / `always`）、`stream`（`main` / `sub`）、`segment_minutes`、`dir`、`max_gb`（0 不限）、`retention_days`（0 不清理）、`overwrite`（`true` 覆盖 / `false` 停止）、`bitrate_kbps`（0 跟随码流）、`min_free_gb`。
 
 ### 链路流量
 
@@ -206,8 +220,12 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 |---|---|
 | `http_port` | ONVIF HTTP 端口，默认 8000 |
 | `rtsp_url` | `auto` 表示自动用 `rtsp://<本机IP>:8554/live` |
-| `width/height/fps/bitrate` | 主码流参数，需与实际流一致 |
+| `width/height/fps/bitrate` | 主码流参数，需与实际流一致；实际设备不支持时自动降级 |
+| `camera` | 采集摄像头名，`auto` 自动识别本机设备（USB/内置/虚拟/无线），留空同 `auto` |
+| `microphone` | 麦克风名，`auto` 自动识别；`none` 关闭音频，设备不存在时也会自动关闭 |
 | `codec` | `h264` 或 `h265`；H.265 仅用于验证编码切换，国标 2016 平台建议保持 H.264 |
+| `encoder` | `auto` / `cpu` / `nvenc` / `qsv` / `amf` / `mf`，不可用时自动回退 CPU |
+| `source.channels[]` | 每通道来源（`camera` / `image` / `video`）与可选覆盖参数 `width/height/fps/bitrate/codec/encoder` |
 | `sub_stream.*` | 子码流开关与 `width/height/fps/bitrate`，对应 `live_sub` |
 | `audio.enabled` | 是否在 ONVIF Profile 中声明 AAC 音轨 |
 | `auth.enabled` | ONVIF 凭据校验总开关 |
@@ -224,8 +242,11 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 | `server.id/domain` | 平台 SIP ID 与域 |
 | `device.id` | 本设备 20 位 ID（第 11–13 位 132） |
 | `device.password` | Digest 认证密码 |
-| `device.local_port` | 本地 SIP 端口，默认 15090 |
-| `channel.id` | 通道 20 位 ID（第 11–13 位 131） |
+| `device.local_port` | UDP 信令的本地监听端口，默认 15090 |
+| `device.sip_transport` | 信令传输：`udp`（默认）或 `tcp`；TCP 时设备主动连平台并保持长连接，不占本地信令端口 |
+| `device_mode` | 接入形态：`nvr`（1 设备 N 通道，默认）或 `ipc`（每通道 1 台独立设备） |
+| `channel.id` | 通道 20 位 ID（第 11–13 位 131），多通道时末四位递增 |
+| `channel.items[]` | 可选，每个通道的 `id/name/manufacturer/model/address`；长度不足时用默认值补齐 |
 | `media.rtsp_url` | `auto` = MediaMTX；也可填其他 RTSP 源 |
 | `media.protocol_version` | `2016` 或 `2022`，影响 `X-GB-Ver`、SDP 字段和字符集 |
 | `media.rtp_payload_size` | RTP 负载大小，默认 1200（适配 VPN/隧道 MTU） |
@@ -241,13 +262,138 @@ EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
 
 概览页的「已注册」来自 GB 进程写入的 `runtime/gb_state.json`，带注册有效期：注册成功才为真，服务停止、注册失败或超过有效期立即变回未注册，不再靠日志推断。
 
+SIP 身份地址默认取「到平台的实际出网网卡地址」，多网卡 / VPN 时和设备用自身网卡对接平台一致；`config/network.json` 显式指定时以配置为准。概览页 GB28181 行显示的 `本机SIP地址:端口` 就是设备实际发给平台的地址。
+
+`device.sip_transport` 选 `tcp` 后，设备主动连接平台 SIP 端口并保持这条长连接，平台在同一连接上回送查询、点播和云台命令，行为和真实 IPC/NVR 的「TCP 信令」一致：
+
+- 隧道 / NAT 只需一条出站映射，不受 UDP 丢包和 MTU 分片影响，目录应答不会再因丢包整次作废。
+- TCP 是字节流，按 `Content-Length` 分帧；可靠传输不再重传，但保留 32 秒事务超时（注册超时仍会降级为未注册）。
+- `Via` / `Contact` 使用实际连接的本地端口，并带 `transport=tcp`。
+- 连接被平台关闭后自动重连并重新注册；配置页保存后重启 GB28181 服务生效。
+- 平台侧需要开启 TCP 信令（WVP 的 `sip.enable-tcp`）。没开启时日志会显示 `TCP 连接 … 失败` 或长时间无响应，切回 `udp` 即可。
+
+### 接入形态
+
+`device_mode` 决定平台侧看到的是「1 台 N 通道设备」还是「N 台单通道设备」：
+
+| 值 | 平台侧 | 设备 ID | 进程 |
+|---|---|---|---|
+| `nvr`（默认） | 1 台设备，N 个通道，目录按字节分片下发 | `device.id` | 1 个 |
+| `ipc` | 每通道 1 台设备，各自目录只有 1 条 | 等于该通道 ID | 每通道 1 个 |
+
+IPC 形态和真实 IPC 直连平台一致：每台设备独立注册、心跳、事务和点播，一台崩溃不影响其他。设备 N 的 UDP 端口是 `local_port + N`，本地控制口是 `control_port + N`；runtime 文件带 `_1`、`_2` 后缀，互不覆盖。
+
+报警命令会广播给所有设备，每台只处理属于自己通道的那条。切换形态后，旧形态在平台上的设备记录不会自动消失，需要在平台删除，或等它注册超时后下线。
+
+实时推流对应一次平台 `INVITE`：每个通道各自一个推流线程和一个 ffmpeg 进程，不同通道可以同时点播，互不踢流；同一通道重复点播只替换自己那一路。平台发 `BYE` 时按 Call-ID 精确停止对应通道，其他通道继续发送。媒体连接被平台关闭或 RTSP 源中断时推流结束，等待平台重新点播，行为和真实国标设备一致。异常原因会写进 `logs/gb_stream.log`，`logs/gb28181.log` 里能看到「RTP 发送中断」「ffmpeg 提前退出」，每行都带通道 ID。
+
+GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像分片；实时推流与录像互不影响，录像停止不会中断直播。
+
 ### 摄像头 / 麦克风名称
 
-`scripts/01-rtsp.ps1` 顶部的 `$Camera` 和 `$Microphone` 默认值对应本机设备。换机器时用下面命令查名字：
+`config/onvif.json` 的 `camera` / `microphone` 默认都是 `auto`：
+
+- 自动枚举本机 DirectShow 设备，兼容 USB、内置、笔记本、虚拟（OBS 等）和无线摄像头。
+- 配置的设备名在这台机器上不存在时，自动退回可用设备（真实设备优先于虚拟设备）。
+- 麦克风不存在或被其他程序占用时自动降为无音频，不影响视频。
+- 配置的分辨率/格式不被支持时，按「1080p MJPG → 自动格式 → 设备默认 → 无音频」逐级降级。
+- 想固定设备时，把 `camera` / `microphone` 填成设备名；`microphone` 填 `none` 表示不要音频。
+
+也可以不编辑文件，直接在客户端「配置」页顶部的「采集设备」卡片操作（三种协议共用，与 GB28181 / ONVIF 标签无关）：
+
+- 「摄像头」「麦克风」是下拉框，列出本机所有可用设备，并标注内置 / USB / 虚拟。
+- 「音频」开关控制是否采集声音；关闭后 ONVIF 也不再声明音轨，采集 ffmpeg 完全不再打开音频设备（排查 `audiodg` 内存占用时用这个开关对比）。
+- 采集是常驻的，不随平台点播启停；点播只在 MediaMTX 上增加读者，不会新建音频会话。
+- 虚拟源路径为空或文件已不存在（例如指向旧版本目录）时自动回退内置画面，不会让该路采集直接退出。
+- 选择后立即写回 `config/onvif.json`，并自动重启 RTSP / ONVIF，不需要再点保存。
+- 卡片第二行显示当前实际设备、分辨率、帧率、格式和音频状态。
+- 插拔设备后点「刷新设备」重新枚举。
+
+### 多通道采集（真实与模拟可混用）
+
+「采集设备」卡片是一个通道列表，每路独立配置：
+
+- 「来源」每路可选 **摄像头 / 图片 / 视频**，同一台设备上可以混用。例如通道 1 接真实摄像头，通道 2/3 放图片或视频。
+- Windows 的 DirectShow 摄像头是独占的，同一时刻只有第一路能用真实设备；其他路选「摄像头」时会自动退成内置图片。
+- 每路可单独覆盖分辨率、帧率、码率；选「跟随全局」则使用「视频编码」里的值。
+- 「＋ 添加通道」新增的一路直接继承通道 1 的参数，不弹窗；最多 8 路。
+- 通道行右侧的 ✕ 删除该路，通道 1 不能删。
+- 每路对应独立 RTSP 路径：
+
+| 通道 | 主码流 | 子码流 |
+|---|---|---|
+| 1 | `rtsp://<IP>:8554/live` | `live_sub` |
+| N | `rtsp://<IP>:8554/live_N` | `live_sub_N` |
+
+- GB28181 目录通道数跟随采集路数，平台可分别点播每一路；点播按 INVITE 里的通道号路由到对应流。
+- ONVIF 每路暴露一个主码流 Profile 和一个子码流 Profile：
+
+| 通道 | 主 Profile | 子 Profile |
+|---|---|---|
+| 1 | `Profile_Main` | `Profile_Sub` |
+| N | `Profile_ChN` | `Profile_ChN_Sub` |
+
+- 「接入」页按通道列出主/副地址，并标注对应的 ONVIF Profile。
+
+```json
+"source": {
+  "channels": [
+    {"type": "camera", "path": ""},
+    {"type": "image", "path": "", "width": 1280, "height": 720, "fps": 25},
+    {"type": "video", "path": "D:\\demo.mp4", "loop": true, "audio": false}
+  ]
+}
+```
+
+图片不填 `path` 时用随包内置的 `assets/media/virtual-camera.jpg`。旧版 `"channels": 2` 的数字写法仍兼容，会自动展开成同一来源的多路。
+
+### 编码器（硬件加速）
+
+「配置 → ONVIF → 视频编码 → 编码器」：
+
+| 选项 | 说明 |
+|---|---|
+| 自动（默认） | 按 `nvenc → qsv → amf → mf → libx264` 探测，用第一个可用的 |
+| CPU | 固定 `libx264` / `libx265` |
+| NVIDIA / Intel / AMD / 系统 | 指定硬件编码器，不可用时自动回退 CPU |
+
+- 探测结果缓存在 `runtime/encoder.json`，换显卡后删掉该文件即可重新探测。
+- 采集日志会写实际生效的编码器，例如 `encoder=h264_amf`。
+- 本机实测（2 路 1080p30，12 逻辑核）：`libx264` 约 23% CPU，AMD AMF 约 6%。
+
+### 实时预览（监控墙）
+
+「预览」页支持 1 / 2 / 4 / 6 / 9 分屏：
+
+- 每格左上角的按钮选择要看的通道，「已用」标记提示该通道已在其他格显示；允许重复。
+- 切换分屏不重置已选通道，新增格子按顺序自动填通道，没有就留空。
+- 每格一个独立 ffmpeg，按格子尺寸缩放，帧率按 1/2 路 6fps、4 路 5fps、6/9 路 3fps 递减。
+- 切到其他页面自动停止全部拉流。
+- 分屏与每格通道保存在 `config/ui.json`，下次打开还原。
+
+### 采集守护与故障恢复
+
+- 采集进程异常退出后自动重启，单路最多连续 3 次，间隔 5 秒；稳定运行 60 秒后计数清零。
+- 概览页显示「N 路运行」；有通道中断时显示「2 / 3 路运行 · 通道 3 恢复中」，连续失败后显示「已停止」并提供「重试」。
+- 通过界面启动的采集才有守护；如果客户端启动时发现上次残留的采集进程，会自动接管并重新登记。
+- 界面回调异常、线程未捕获异常、原生崩溃的堆栈都写入 `logs/shell.log` 和 `logs/crash.log`。
+
+### 配置页参数
+
+- 参数按「设备信息 / 视频编码 / 认证 / 子码流 / RTSP 认证」分类，GB28181 按「平台接入 / 设备参数 / 通道 / 媒体与位置」分类。
+- GB28181 的「目录通道」跟随采集路数，每通道可单独设置 ID、名称、厂商、型号、安装地址，保存后重启 GB28181 生效；改通道名称后平台需要重新查询 Catalog。
+- 「网络」标签可选择设备对外使用的网卡地址（默认自动）。自动模式下 RTSP / ONVIF 取默认路由网卡，GB28181 取到平台的实际出网网卡；多网卡或 VPN 时两者可能不同，保存后需重启对应服务。
+- 帧率、码率使用预设档位，不需要手输；分辨率仍可自定义。
+- 认证、子码流、RTSP 认证关闭时，对应的账号密码 / 子码流参数自动隐藏。
+- 位置不再手填经纬度：点「地图选择」打开地图，可搜索地名、拖动/缩放地图、单击选点，确定后自动回填。底图为高德（GCJ-02），写入配置时自动转换为 WGS-84。
+
+查看本机设备名：
 
 ```powershell
 ffmpeg -f dshow -list_devices true -i dummy
 ```
+
+`scripts/01-rtsp.ps1` 的 `-Camera` / `-Microphone` 参数同样支持 `auto`。
 
 ## 打包
 

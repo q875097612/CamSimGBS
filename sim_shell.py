@@ -14,10 +14,13 @@
 只用标准库 tkinter，不引入第三方依赖。
 """
 
+import base64
 import ctypes
 import json
+import math
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -26,7 +29,7 @@ import time
 import tkinter as tk
 import urllib.parse
 import urllib.request
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import core
 import paths
@@ -43,8 +46,63 @@ LOG_DIR = paths.LOG_DIR
 ASSETS_DIR = paths.ASSETS_DIR
 LOCK_PORT = 8091
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# Windows 上 Python 会先尝试不可达的 IPv6 地址，地图瓦片/地名搜索容易超时。
+# 客户端只访问本地服务和 IPv4 站点，这里统一优先 IPv4。
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_first(*args, **kwargs):
+    infos = _ORIG_GETADDRINFO(*args, **kwargs)
+    v4 = [item for item in infos if item[0] == socket.AF_INET]
+    return v4 or infos
+
+
+socket.getaddrinfo = _ipv4_first
+
+# 地图瓦片和地名搜索走系统代理（如果有），否则直连
+_MAP_OPENER = {"opener": None}
+
+
+def _system_proxies():
+    proxies = {}
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion"
+                    r"\Internet Settings") as key:
+                enabled = winreg.QueryValueEx(key, "ProxyEnable")[0]
+                server = winreg.QueryValueEx(key, "ProxyServer")[0]
+        except OSError:
+            enabled, server = 0, ""
+        if enabled and server:
+            if "=" in server:
+                for part in server.split(";"):
+                    name, _, addr = part.partition("=")
+                    if name and addr:
+                        proxies[name.strip()] = "http://" + addr.strip()
+            else:
+                proxies["http"] = "http://" + server
+                proxies["https"] = "http://" + server
+    env = urllib.request.getproxies()
+    for name in ("http", "https"):
+        if not proxies.get(name) and env.get(name):
+            proxies[name] = env[name]
+    return proxies
+
+
+def _map_urlopen(req, timeout=12):
+    if _MAP_OPENER["opener"] is None:
+        proxies = _system_proxies()
+        if proxies.get("http") or proxies.get("https"):
+            _MAP_OPENER["opener"] = urllib.request.build_opener(
+                urllib.request.ProxyHandler(proxies))
+        else:
+            _MAP_OPENER["opener"] = urllib.request.build_opener()
+    return _MAP_OPENER["opener"].open(req, timeout=timeout)
 ONVIF_PTZ_URL = "http://127.0.0.1:8000/onvif/ptz_service"
-GB_CONTROL = ("127.0.0.1", 15091)
 
 DPI_SCALE = 1.0
 
@@ -88,7 +146,7 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2"
 
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {
@@ -275,17 +333,20 @@ class SelectBox(tk.Frame):
     点击外部能正常关闭。
     """
 
-    def __init__(self, parent, value, options, font_size=9):
+    def __init__(self, parent, value, options, font_size=9, command=None,
+                 width=None):
         super().__init__(parent, bg=LINE, bd=0, highlightthickness=0)
         self._items = [(str(label), str(val)) for label, val in options]
         self._labels = {val: label for label, val in self._items}
         self._var = tk.StringVar(value=str(value))
+        self._command = command
         self._body = tk.Frame(self, bg="#ffffff")
         self._body.pack(fill="both", expand=True, padx=1, pady=1)
         self._label = tk.Label(
             self._body, text=self._labels.get(str(value), str(value)),
             bg="#ffffff", fg=TEXT, font=(FONT, font_size), anchor="w",
-            padx=S(8), pady=S(2), cursor="hand2")
+            padx=S(8), pady=S(2), cursor="hand2",
+            width=width or 0)
         self._label.pack(side="left", fill="both", expand=True)
         self._arrow = tk.Canvas(
             self._body, width=S(20), height=S(20), bg="#ffffff",
@@ -361,6 +422,8 @@ class SelectBox(tk.Frame):
     def _choose(self, value):
         self.set(value)
         self._close_panel()
+        if self._command:
+            self._command(value)
 
     def _close_panel(self):
         panel = self._panel
@@ -384,6 +447,431 @@ class SelectBox(tk.Frame):
         value = str(value)
         self._var.set(value)
         self._label.config(text=self._labels.get(value, value))
+
+
+MAP_CACHE = os.path.join(paths.RUNTIME_DIR, "mapcache")
+
+
+def _deg2num(lat, lon, zoom):
+    """经纬度转 Web Mercator 瓦片坐标（浮点，单位：瓦片）。"""
+    lat = max(-85.05112878, min(85.05112878, float(lat)))
+    n = 2 ** zoom
+    x = (lon + 180.0) / 360.0 * n
+    lat_r = math.radians(lat)
+    y = (1.0 - math.log(math.tan(lat_r) + 1.0 / math.cos(lat_r))
+         / math.pi) / 2.0 * n
+    return x, y
+
+
+def _num2deg(x, y, zoom):
+    """Web Mercator 瓦片坐标转经纬度。"""
+    n = 2 ** zoom
+    lon = x / n * 360.0 - 180.0
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n))))
+    return lat, lon
+
+
+# 高德/腾讯底图使用 GCJ-02，GB28181 上报用 WGS-84，两者需要互转
+_GCJ_A = 6378245.0
+_GCJ_EE = 0.00669342162296594323
+
+
+def _out_of_china(lat, lon):
+    return not (73.66 < lon < 135.05 and 3.86 < lat < 53.55)
+
+
+def _gcj_delta(lat, lon):
+    def transform_lat(x, y):
+        ret = (-100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y
+               + 0.1 * x * y + 0.2 * math.sqrt(abs(x)))
+        ret += (20.0 * math.sin(6.0 * x * math.pi)
+                + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
+        ret += (20.0 * math.sin(y * math.pi)
+                + 40.0 * math.sin(y / 3.0 * math.pi)) * 2.0 / 3.0
+        ret += (160.0 * math.sin(y / 12.0 * math.pi)
+                + 320.0 * math.sin(y * math.pi / 30.0)) * 2.0 / 3.0
+        return ret
+
+    def transform_lon(x, y):
+        ret = (300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y
+               + 0.1 * math.sqrt(abs(x)))
+        ret += (20.0 * math.sin(6.0 * x * math.pi)
+                + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
+        ret += (20.0 * math.sin(x * math.pi)
+                + 40.0 * math.sin(x / 3.0 * math.pi)) * 2.0 / 3.0
+        ret += (150.0 * math.sin(x / 12.0 * math.pi)
+                + 300.0 * math.sin(x / 30.0 * math.pi)) * 2.0 / 3.0
+        return ret
+
+    dlat = transform_lat(lon - 105.0, lat - 35.0)
+    dlon = transform_lon(lon - 105.0, lat - 35.0)
+    radlat = lat / 180.0 * math.pi
+    magic = math.sin(radlat)
+    magic = 1 - _GCJ_EE * magic * magic
+    sqrtmagic = math.sqrt(magic)
+    dlat = (dlat * 180.0) / ((_GCJ_A * (1 - _GCJ_EE))
+                             / (magic * sqrtmagic) * math.pi)
+    dlon = (dlon * 180.0) / (_GCJ_A / sqrtmagic
+                             * math.cos(radlat) * math.pi)
+    return dlat, dlon
+
+
+def _wgs84_to_gcj02(lat, lon):
+    if _out_of_china(lat, lon):
+        return lat, lon
+    dlat, dlon = _gcj_delta(lat, lon)
+    return lat + dlat, lon + dlon
+
+
+def _gcj02_to_wgs84(lat, lon):
+    if _out_of_china(lat, lon):
+        return lat, lon
+    wlat, wlon = lat, lon
+    for _ in range(8):
+        glat, glon = _wgs84_to_gcj02(wlat, wlon)
+        wlat += lat - glat
+        wlon += lon - glon
+    return wlat, wlon
+
+
+class LocationPicker(tk.Toplevel):
+    """地图选点窗口。
+
+    拖动平移、滚轮缩放、点击选点，也可以搜索地名直接定位。
+    瓦片来自 OpenStreetMap，缓存在 runtime/mapcache，离线时仍可盲选。
+    """
+
+    TILE_SIZE = 256
+    # 高德底图国内可用性好、中文标注；坐标为 GCJ-02，对外仍用 WGS-84
+    TILE_URL = ("https://webrd0{sub}.is.autonavi.com/appmaptile"
+                "?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}")
+    USER_AGENT = "CamSimGBS/0.1 (location picker)"
+
+    def __init__(self, parent, lat, lon, on_confirm):
+        super().__init__(parent)
+        self.on_confirm = on_confirm
+        self._tiles = {}
+        self._tile_order = []
+        self._loading = set()
+        self._failed = set()
+        self._tile_queue = queue.Queue()
+        self._search_queue = queue.Queue()
+        self._press = None
+        self._drag_distance = 0
+        self._pending = None
+        self._poll_job = None
+
+        try:
+            self.selected = (float(lat), float(lon))
+        except (TypeError, ValueError):
+            self.selected = (39.916527, 116.397128)
+        if (not -90 < self.selected[0] < 90
+                or not -180 < self.selected[1] < 180
+                or (abs(self.selected[0]) < 0.01
+                    and abs(self.selected[1]) < 0.01)):
+            self.selected = (39.916527, 116.397128)
+        self.center_lat, self.center_lon = _wgs84_to_gcj02(*self.selected)
+        self.zoom = 13
+
+        self.title("选择位置")
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.resizable(True, True)
+        w, h = S(880), S(620)
+        px = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
+        py = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 2)
+        self.geometry(f"{w}x{h}+{px}+{py}")
+        self.minsize(S(640), S(460))
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda e: self.close())
+        self._poll_job = self.after(80, self._poll)
+        self.after(60, self.redraw)
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    # ---------------- 界面 ----------------
+
+    def _build(self):
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill="x", padx=S(14), pady=(S(12), S(0)))
+        tk.Label(head, text="搜索", bg=BG, fg=MUTED,
+                 font=(FONT, 9)).pack(side="left")
+        self.search_var = tk.StringVar()
+        entry = tk.Entry(
+            head, textvariable=self.search_var, relief="flat", bd=0,
+            bg="#ffffff", fg=TEXT, font=(FONT, 9), highlightthickness=1,
+            highlightbackground="#d9dde2", highlightcolor=ACCENT,
+            insertbackground=TEXT)
+        entry.pack(side="left", fill="x", expand=True,
+                  padx=(S(8), S(8)), ipady=S(4))
+        entry.bind("<Return>", self.search)
+        entry.focus_set()
+        FlatButton(head, "搜索", kind="secondary", padx=14, pady=4,
+                   command=self.search).pack(side="left")
+
+        self.status = tk.Label(
+            self, text="拖动地图 · 滚轮缩放 · 点击选点",
+            bg=BG, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.status.pack(fill="x", padx=S(14), pady=(S(4), S(6)))
+
+        box = tk.Frame(self, bg=LINE)
+        box.pack(fill="both", expand=True, padx=S(14))
+        self.canvas = tk.Canvas(
+            box, bg="#e8eaed", highlightthickness=0, bd=0,
+            cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True, padx=1, pady=1)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Configure>", lambda e: self._schedule_redraw())
+
+        foot = tk.Frame(self, bg=BG)
+        foot.pack(fill="x", padx=S(14), pady=S(12))
+        self.coord_label = tk.Label(
+            foot, text="", bg=BG, fg=TEXT, font=(MONO, 9))
+        self.coord_label.pack(side="left")
+        FlatButton(foot, "确定", kind="primary", padx=18, pady=5,
+                   command=self.confirm).pack(side="right")
+        FlatButton(foot, "取消", kind="secondary", padx=18, pady=5,
+                   command=self.close).pack(side="right", padx=(0, S(8)))
+        self._update_coord()
+
+    def _update_coord(self):
+        lat, lon = self.selected
+        self.coord_label.config(text=f"纬度 {lat:.6f}    经度 {lon:.6f}")
+
+    # ---------------- 交互 ----------------
+
+    def _on_press(self, event):
+        self._press = (event.x, event.y)
+        self._drag_distance = 0
+        self.canvas.config(cursor="fleur")
+
+    def _on_drag(self, event):
+        if not self._press:
+            return
+        x0, y0 = self._press
+        dx, dy = event.x - x0, event.y - y0
+        self._drag_distance += abs(dx) + abs(dy)
+        self._press = (event.x, event.y)
+        cx, cy = _deg2num(self.center_lat, self.center_lon, self.zoom)
+        cx -= dx / self.TILE_SIZE
+        cy -= dy / self.TILE_SIZE
+        self.center_lat, self.center_lon = _num2deg(cx, cy, self.zoom)
+        self._schedule_redraw()
+
+    def _on_release(self, event):
+        self.canvas.config(cursor="crosshair")
+        if self._press and self._drag_distance < 6:
+            self._select_at(event.x, event.y)
+        self._press = None
+
+    def _on_wheel(self, event):
+        step = 1 if event.delta > 0 else -1
+        self.zoom = max(3, min(18, self.zoom + step))
+        self._schedule_redraw()
+
+    def _select_at(self, x, y):
+        w = self.canvas.winfo_width() or 1
+        h = self.canvas.winfo_height() or 1
+        cx, cy = _deg2num(self.center_lat, self.center_lon, self.zoom)
+        wx = cx + (x - w / 2) / self.TILE_SIZE
+        wy = cy + (y - h / 2) / self.TILE_SIZE
+        glat, glon = _num2deg(wx, wy, self.zoom)
+        # 底图是 GCJ-02，存回 WGS-84 供 GB28181 上报
+        self.selected = _gcj02_to_wgs84(glat, glon)
+        self._update_coord()
+        self.redraw()
+
+    # ---------------- 瓦片 ----------------
+
+    def _schedule_redraw(self):
+        if self._pending is None:
+            self._pending = self.after(30, self._redraw_now)
+
+    def _redraw_now(self):
+        self._pending = None
+        self.redraw()
+
+    def redraw(self):
+        if not self.winfo_exists():
+            return
+        c = self.canvas
+        w = c.winfo_width() or 1
+        h = c.winfo_height() or 1
+        c.delete("tile", "marker")
+        cx, cy = _deg2num(self.center_lat, self.center_lon, self.zoom)
+        half_x = w / 2.0 / self.TILE_SIZE
+        half_y = h / 2.0 / self.TILE_SIZE
+        first_x = int(math.floor(cx - half_x))
+        last_x = int(math.floor(cx + half_x))
+        first_y = int(math.floor(cy - half_y))
+        last_y = int(math.floor(cy + half_y))
+        n = 2 ** self.zoom
+        for tx in range(first_x, last_x + 1):
+            for ty in range(first_y, last_y + 1):
+                if ty < 0 or ty >= n:
+                    continue
+                px = (tx - cx) * self.TILE_SIZE + w / 2.0
+                py = (ty - cy) * self.TILE_SIZE + h / 2.0
+                img = self._get_tile(self.zoom, tx % n, ty)
+                if img is not None:
+                    c.create_image(px, py, image=img, anchor="nw",
+                                   tags="tile")
+                else:
+                    c.create_rectangle(
+                        px, py, px + self.TILE_SIZE, py + self.TILE_SIZE,
+                        fill="#e3e6ea", outline="#d6dade", tags="tile")
+        mx, my = self._selected_screen(cx, cy, w, h)
+        c.create_line(mx, my - 22, mx, my - 6, fill=BAD, width=2,
+                      tags="marker")
+        c.create_oval(mx - 7, my - 7, mx + 7, my + 7, fill=BAD,
+                      outline="#ffffff", width=2, tags="marker")
+
+    def _selected_screen(self, cx, cy, w, h):
+        glat, glon = _wgs84_to_gcj02(*self.selected)
+        sx, sy = _deg2num(glat, glon, self.zoom)
+        return ((sx - cx) * self.TILE_SIZE + w / 2.0,
+                (sy - cy) * self.TILE_SIZE + h / 2.0)
+
+    def _get_tile(self, z, x, y):
+        key = (z, x, y)
+        if key in self._failed:
+            return None
+        img = self._tiles.get(key)
+        if img is not None:
+            return img
+        if key not in self._loading:
+            self._loading.add(key)
+            threading.Thread(
+                target=self._fetch_tile, args=(z, x, y), daemon=True).start()
+        return None
+
+    def _fetch_tile(self, z, x, y):
+        key = (z, x, y)
+        path = os.path.join(MAP_CACHE, str(z), str(x), f"{y}.png")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as f:
+                    data = f.read()
+            else:
+                url = self.TILE_URL.format(
+                    sub=(x + y) % 4 + 1, z=z, x=x, y=y)
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": self.USER_AGENT})
+                with _map_urlopen(req, timeout=10) as r:
+                    data = r.read()
+                if len(data) < 100:
+                    raise OSError("empty tile")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+            self._tile_queue.put((key, data))
+        except Exception:  # noqa: BLE001
+            self._tile_queue.put((key, None))
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                key, data = self._tile_queue.get_nowait()
+                self._loading.discard(key)
+                if data is None:
+                    self._failed.add(key)
+                    continue
+                try:
+                    img = tk.PhotoImage(data=base64.b64encode(data))
+                except tk.TclError:
+                    self._failed.add(key)
+                    continue
+                self._tiles[key] = img
+                self._tile_order.append(key)
+                while len(self._tile_order) > 400:
+                    old = self._tile_order.pop(0)
+                    self._tiles.pop(old, None)
+                if key[0] == self.zoom:
+                    self.redraw()
+        except queue.Empty:
+            pass
+
+        try:
+            while True:
+                result = self._search_queue.get_nowait()
+                self._search_done(result)
+        except queue.Empty:
+            pass
+
+        self._poll_job = self.after(100, self._poll)
+
+    # ---------------- 搜索 ----------------
+
+    def search(self, _event=None):
+        q = self.search_var.get().strip()
+        if not q:
+            return
+        self.status.config(text=f"正在搜索“{q}”…", fg=MUTED)
+
+        def work():
+            try:
+                url = ("https://nominatim.openstreetmap.org/search?"
+                       + urllib.parse.urlencode({
+                           "q": q, "format": "json", "limit": 1,
+                           "accept-language": "zh-CN"}))
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": self.USER_AGENT})
+                with _map_urlopen(req, timeout=12) as r:
+                    data = json.load(r)
+                if data:
+                    item = data[0]
+                    self._search_queue.put((
+                        float(item["lat"]), float(item["lon"]),
+                        item.get("display_name") or q))
+                else:
+                    self._search_queue.put(("none", q))
+            except Exception as exc:  # noqa: BLE001
+                self._search_queue.put(("error", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _search_done(self, result):
+        if result[0] == "none":
+            self.status.config(text=f"没有找到“{result[1]}”", fg=BAD)
+            return
+        if result[0] == "error":
+            self.status.config(text=f"搜索失败：{result[1]}", fg=BAD)
+            return
+        lat, lon, name = result
+        self.selected = (lat, lon)
+        self.center_lat, self.center_lon = _wgs84_to_gcj02(lat, lon)
+        self.zoom = max(self.zoom, 14)
+        self._update_coord()
+        self.status.config(text=f"已定位：{str(name)[:70]}", fg=OK)
+        self.redraw()
+
+    # ---------------- 关闭 ----------------
+
+    def confirm(self):
+        lat, lon = self.selected
+        self.close()
+        self.on_confirm(lat, lon)
+
+    def close(self):
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
 
 
 def draw_nav_icon(canvas, name, color, size=None):
@@ -470,62 +958,199 @@ LOGS = [
     ("shell", "客户端"),
 ]
 
-GB_FIELDS = [
-    ("平台 IP", "server.ip", "text"),
-    ("平台端口", "server.port", "int"),
-    ("平台 ID", "server.id", "text"),
-    ("平台域", "server.domain", "text"),
-    ("设备 ID", "device.id", "text"),
-    ("设备名称", "device.name", "text"),
-    ("接入密码", "device.password", "text"),
-    ("本地端口", "device.local_port", "int"),
-    ("注册有效期", "device.register_expire", "int"),
-    ("心跳周期", "device.heartbeat", "int"),
-    ("通道 ID", "channel.id", "text"),
-    ("通道名称", "channel.name", "text"),
-    ("协议版本", "media.protocol_version", "choice", ["2016", "2022"]),
-    ("RTP 负载", "media.payload_type", "int"),
-    ("RTSP 源", "media.rtsp_url", "text"),
-    ("位置能力", "device.position_capability", "bool"),
-    ("经度", "device.longitude", "text"),
-    ("纬度", "device.latitude", "text"),
+# 码率/帧率这类参数用预设档位，避免用户输入不合理的值
+BITRATE_PRESETS = [512, 1000, 2000, 3000, 4000, 6000, 8000]
+FPS_PRESETS = [10, 15, 20, 25, 30]
+SUB_BITRATE_PRESETS = [256, 512, 800, 1024, 1536, 2048]
+SUB_FPS_PRESETS = [5, 10, 15, 20, 25]
+
+
+def _kbps_options(values):
+    return [(f"{v} kbps", str(v)) for v in values]
+
+
+def _fps_options(values):
+    return [(f"{v} fps", str(v)) for v in values]
+
+
+def _field(label, path, kind, options=None, depends=None):
+    """配置字段：(标签, 配置路径, 控件类型, 选项, 依赖条件)。
+
+    depends 形如 ("auth.enabled", ("true",))：依赖字段当前值满足时才显示。
+    """
+    return (label, path, kind, options, depends)
+
+
+_ON = ("true",)
+AUTH_ON = ("auth.enabled", _ON)
+SUB_ON = ("sub_stream.enabled", _ON)
+RTSP_AUTH_ON = ("rtsp_auth.enabled", _ON)
+
+GB_GROUPS = [
+    ("平台接入", [
+        _field("平台 IP", "server.ip", "text"),
+        _field("平台端口", "server.port", "int"),
+        _field("平台 ID", "server.id", "text"),
+        _field("平台域", "server.domain", "text"),
+        _field("接入形态", "device_mode", "choice",
+               [("NVR 多通道", "nvr"), ("IPC 独立设备", "ipc")]),
+        _field("信令传输", "device.sip_transport", "choice",
+               [("UDP", "udp"), ("TCP", "tcp")]),
+    ]),
+    ("设备参数", [
+        _field("设备 ID", "device.id", "text"),
+        _field("设备名称", "device.name", "text"),
+        _field("接入密码", "device.password", "text"),
+        _field("UDP 本地端口", "device.local_port", "int"),
+        _field("注册有效期", "device.register_expire", "int"),
+        _field("心跳周期", "device.heartbeat", "int"),
+    ]),
+    ("通道", [
+        _field("通道 ID", "channel.id", "text"),
+        _field("默认通道名", "channel.name", "text"),
+    ]),
+    ("媒体与位置", [
+        _field("协议版本", "media.protocol_version", "choice",
+               [("2016", "2016"), ("2022", "2022")]),
+        _field("RTP 负载", "media.payload_type", "int"),
+        _field("RTSP 源", "media.rtsp_url", "text"),
+        _field("位置能力", "device.position_capability", "bool"),
+        _field("位置", "device.position", "geo"),
+    ]),
 ]
 
-ONVIF_FIELDS = [
-    ("设备名称", "device.name", "text"),
-    ("厂商", "device.manufacturer", "text"),
-    ("型号", "device.model", "text"),
-    ("固件", "device.firmware", "text"),
-    ("序列号", "device.serial", "text"),
-    ("HTTP 端口", "http_port", "int"),
-    ("RTSP 源", "rtsp_url", "text"),
-    ("宽度", "width", "int"),
-    ("高度", "height", "int"),
-    ("帧率", "fps", "int"),
-    ("码率 kbps", "bitrate", "int"),
-    ("编码", "codec", "choice", ["h264", "h265"]),
-    ("摄像头", "camera", "text"),
-    ("麦克风", "microphone", "text"),
-    ("音频", "audio.enabled", "bool"),
-    ("认证开关", "auth.enabled", "bool"),
-    ("认证账号", "auth.username", "text"),
-    ("认证密码", "auth.password", "text"),
-    ("强制认证", "auth.require", "bool"),
-    ("子码流", "sub_stream.enabled", "bool"),
-    ("子码流宽", "sub_stream.width", "int"),
-    ("子码流高", "sub_stream.height", "int"),
-    ("子码流帧率", "sub_stream.fps", "int"),
-    ("子码流码率", "sub_stream.bitrate", "int"),
-    ("RTSP 认证", "rtsp_auth.enabled", "bool"),
-    ("RTSP 账号", "rtsp_auth.username", "text"),
-    ("RTSP 密码", "rtsp_auth.password", "text"),
+# 摄像头 / 麦克风 / 音频是全局采集设置，不放在 ONVIF 分组里
+ONVIF_GROUPS = [
+    ("设备信息", [
+        _field("设备名称", "device.name", "text"),
+        _field("厂商", "device.manufacturer", "text"),
+        _field("型号", "device.model", "text"),
+        _field("固件", "device.firmware", "text"),
+        _field("序列号", "device.serial", "text"),
+        _field("HTTP 端口", "http_port", "int"),
+        _field("RTSP 源", "rtsp_url", "text"),
+    ]),
+    ("视频编码", [
+        _field("宽度", "width", "int"),
+        _field("高度", "height", "int"),
+        _field("帧率", "fps", "choice", _fps_options(FPS_PRESETS)),
+        _field("码率", "bitrate", "choice", _kbps_options(BITRATE_PRESETS)),
+        _field("编码", "codec", "choice",
+               [("H.264", "h264"), ("H.265", "h265")]),
+        _field("编码器", "encoder", "choice", core.ENCODER_CHOICES),
+    ]),
+    ("认证", [
+        _field("认证开关", "auth.enabled", "bool"),
+        _field("认证账号", "auth.username", "text", None, AUTH_ON),
+        _field("认证密码", "auth.password", "text", None, AUTH_ON),
+        _field("强制认证", "auth.require", "bool", None, AUTH_ON),
+    ]),
+    ("子码流", [
+        _field("子码流", "sub_stream.enabled", "bool"),
+        _field("子码流宽", "sub_stream.width", "int", None, SUB_ON),
+        _field("子码流高", "sub_stream.height", "int", None, SUB_ON),
+        _field("子码流帧率", "sub_stream.fps", "choice",
+               _fps_options(SUB_FPS_PRESETS), SUB_ON),
+        _field("子码流码率", "sub_stream.bitrate", "choice",
+               _kbps_options(SUB_BITRATE_PRESETS), SUB_ON),
+    ]),
+    ("RTSP 认证", [
+        _field("RTSP 认证", "rtsp_auth.enabled", "bool"),
+        _field("RTSP 账号", "rtsp_auth.username", "text", None, RTSP_AUTH_ON),
+        _field("RTSP 密码", "rtsp_auth.password", "text", None, RTSP_AUTH_ON),
+    ]),
 ]
 
+RECORDING_GROUPS = [
+    ("录像计划", [
+        _field("录像模式", "mode", "choice",
+               [("手动", "manual"), ("全天录像", "always")]),
+        _field("码流", "stream", "choice",
+               [("主码流", "main"), ("子码流", "sub")]),
+        _field("分片时长", "segment_minutes", "choice",
+               [("1 分钟", "1"), ("5 分钟", "5"), ("10 分钟", "10"),
+                ("15 分钟", "15"), ("30 分钟", "30")]),
+    ]),
+    ("存储管理", [
+        _field("存储目录", "dir", "dir"),
+        _field("容量上限", "max_gb", "choice",
+               [("5 GB", "5"), ("10 GB", "10"), ("20 GB", "20"),
+                ("50 GB", "50"), ("100 GB", "100"), ("不限", "0")]),
+        _field("保留天数", "retention_days", "choice",
+               [("不清理", "0"), ("7 天", "7"), ("15 天", "15"),
+                ("30 天", "30"), ("60 天", "60")]),
+        _field("磁盘满时", "overwrite", "choice",
+               [("覆盖最旧", "true"), ("停止录像", "false")]),
+        _field("录像码率", "bitrate_kbps", "choice",
+               [("跟随码流", "0"), ("1 Mbps", "1024"), ("2 Mbps", "2048"),
+                ("3 Mbps", "3072"), ("4 Mbps", "4096"), ("8 Mbps", "8192")]),
+        _field("最低剩余", "min_free_gb", "choice",
+               [("1 GB", "1"), ("2 GB", "2"), ("5 GB", "5"), ("10 GB", "10")]),
+    ]),
+]
 
-# 修改这些键需要重启 RTSP（采集/编码/认证）
+NETWORK_GROUPS = [
+    ("网络接口", [
+        _field("网卡", "ip", "choice", [("自动（默认路由）", "auto")]),
+    ]),
+]
+
+# 报警：配置项，触发操作在表单下方的报警面板里
+ALARM_GROUPS = [
+    ("上报", [
+        _field("报警上报", "enabled", "bool"),
+        _field("循环间隔", "loop_interval", "choice",
+               [("10 秒", "10"), ("30 秒", "30"), ("60 秒", "60")]),
+    ]),
+    ("品牌画像", [
+        _field("设备画像", "profile", "choice",
+               [("通用 IPC", "generic_ipc"),
+                ("海康 IPC", "hikvision_ipc"),
+                ("海康 NVR", "hikvision_nvr"),
+                ("大华 IPC", "dahua_ipc"),
+                ("大华 NVR", "dahua_nvr"),
+                ("宇视 IPC", "uniview_ipc"),
+                ("华为 IPC", "huawei_ipc")]),
+        _field("通道数量", "channels", "choice",
+               [("跟随画像", "0"), ("1 通道", "1"), ("4 通道", "4"),
+                ("8 通道", "8"), ("16 通道", "16")]),
+    ]),
+]
+
+GB_FIELDS = [spec for _, specs in GB_GROUPS for spec in specs]
+ONVIF_FIELDS = [spec for _, specs in ONVIF_GROUPS for spec in specs]
+RECORDING_FIELDS = [spec for _, specs in RECORDING_GROUPS for spec in specs]
+NETWORK_FIELDS = [spec for _, specs in NETWORK_GROUPS for spec in specs]
+ALARM_FIELDS = [spec for _, specs in ALARM_GROUPS for spec in specs]
+
+ALARM_TYPE_OPTIONS = [
+    ("移动侦测", "motion"),
+    ("视频丢失", "video_loss"),
+    ("视频遮挡", "cover"),
+    ("区域入侵", "intrusion"),
+    ("越界侦测", "tripwire"),
+    ("进入区域", "enter_area"),
+    ("离开区域", "leave_area"),
+    ("徘徊检测", "loiter"),
+    ("人员聚集", "crowd"),
+    ("物品遗留", "left_object"),
+    ("物品拿取", "taken_object"),
+    ("快速移动", "fast_move"),
+    ("硬盘满", "disk_full"),
+    ("硬盘故障", "disk_error"),
+    ("风扇故障", "fan_error"),
+    ("设备防拆", "tamper"),
+    ("高温", "over_temp"),
+    ("低温", "low_temp"),
+]
+ALARM_PRIORITY_OPTIONS = [("一级", "1"), ("二级", "2"),
+                          ("三级", "3"), ("四级", "4")]
+
+
+# 修改这些键需要重启 RTSP（采集设备/音频变化会即时重启，不在这里）
 RTSP_KEYS = (
-    "rtsp_url", "width", "height", "fps", "bitrate", "codec",
-    "sub_stream", "rtsp_auth", "camera", "microphone",
+    "rtsp_url", "width", "height", "fps", "bitrate", "codec", "encoder",
+    "sub_stream", "rtsp_auth",
 )
 
 
@@ -536,6 +1161,46 @@ def log(msg):
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except OSError:
         pass
+
+
+_CRASH_STATE = {"installed": False, "stream": None}
+
+
+def install_crash_handlers():
+    """把界面、线程和原生崩溃都写进 logs，无控制台打包后才有据可查。"""
+    if _CRASH_STATE["installed"]:
+        return
+    _CRASH_STATE["installed"] = True
+    import faulthandler
+    import traceback
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    try:
+        # faulthandler 要持有文件对象，进程存续期间不能关
+        stream = open(os.path.join(LOG_DIR, "crash.log"), "a",
+                      buffering=1, encoding="utf-8")
+        _CRASH_STATE["stream"] = stream
+        faulthandler.enable(file=stream, all_threads=True)
+    except OSError:
+        pass
+
+    def hook(exc_type, exc, tb):
+        log("[crash] 未捕获异常\n"
+            + "".join(traceback.format_exception(
+                exc_type, exc, tb)).rstrip())
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = hook
+
+    def thread_hook(args):
+        log(f"[crash] 线程 {getattr(args.thread, 'name', '?')} 异常\n"
+            + "".join(traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback)).rstrip())
+
+    threading.excepthook = thread_hook
+    log(f"[app] 启动 pid={os.getpid()} "
+        f"frozen={bool(getattr(sys, 'frozen', False))} "
+        f"python={sys.version.split()[0]}")
 
 
 def get_path(data, path):
@@ -576,6 +1241,13 @@ def fmt_bytes(value):
     if value >= 1024:
         return f"{value / 1024:.1f} KB"
     return f"{value:.0f} B"
+
+
+def fmt_duration(seconds):
+    seconds = int(seconds or 0)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
 def load_brand_logo(target):
@@ -629,6 +1301,25 @@ def load_ui_icon(name, color, target):
         return None
 
 
+def load_protocol_icon(key, on, target=24):
+    """协议图标：运行态蓝色、停止态灰色，按目标高度挑尺寸。"""
+    state = "on" if on else "off"
+    best = None
+    for size in (24, 48):
+        path = os.path.join(ASSETS_DIR, "protocol",
+                            f"{key}-{state}-{size}.png")
+        if not os.path.exists(path):
+            continue
+        if best is None or abs(size - target) < abs(best[0] - target):
+            best = (size, path)
+    if best is None:
+        return None
+    try:
+        return tk.PhotoImage(file=best[1])
+    except tk.TclError:
+        return None
+
+
 def load_spinner_frames(color, target):
     """加载 12 帧旋转动画。"""
     size = 20 if target <= 22 else 24
@@ -643,6 +1334,223 @@ def load_spinner_frames(color, target):
     return frames
 
 
+# --------------------------------------------------------------------------
+# 实时预览：监控墙
+# --------------------------------------------------------------------------
+
+PV_LAYOUTS = {1: (1, 1), 2: (2, 1), 4: (2, 2), 6: (3, 2), 9: (3, 3)}
+PV_CELL_SIZE = {1: (880, 494), 2: (440, 330), 4: (440, 248),
+                6: (292, 234), 9: (292, 160)}
+PV_FPS = {1: 6, 2: 6, 4: 5, 6: 3, 9: 3}
+
+
+def _ui_config_path():
+    return os.path.join(paths.CONFIG_DIR, "ui.json")
+
+
+def load_preview_layout():
+    """上次使用的分屏与每格通道。"""
+    try:
+        with open(_ui_config_path(), "r", encoding="utf-8-sig") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError):
+        return 1, []
+    preview = data.get("preview") or {}
+    try:
+        layout = int(preview.get("layout") or 1)
+    except (TypeError, ValueError):
+        layout = 1
+    if layout not in PV_LAYOUTS:
+        layout = 1
+    cells = []
+    for value in preview.get("cells") or []:
+        try:
+            cells.append(max(0, int(value)))
+        except (TypeError, ValueError):
+            cells.append(0)
+    return layout, cells
+
+
+def save_preview_layout(layout, cells):
+    path = _ui_config_path()
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError):
+        data = {}
+    data["preview"] = {"layout": int(layout),
+                       "cells": [int(c) for c in cells]}
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+class WallCell:
+    """监控墙的一格：独立 ffmpeg 解码，PNG 帧直接转 PhotoImage。"""
+
+    def __init__(self, app, parent, index):
+        self.app = app
+        self.index = index
+        self.channel = 0
+        self.proc = None
+        self.q = queue.Queue(maxsize=2)
+        self.photo = None
+        self._menu_widget = None
+
+        self.frame = tk.Frame(parent, bg=BLACK, highlightbackground="#2b323a",
+                              highlightthickness=1)
+        self.view = tk.Label(self.frame, bg=BLACK, text="", fg="#767e88",
+                             font=(FONT, 9), bd=0)
+        self.view.place(x=0, y=0, relwidth=1, relheight=1)
+
+        bar = tk.Frame(self.frame, bg=CARD)
+        bar.place(x=0, y=0, relwidth=1, height=S(26))
+        self.btn = FlatButton(bar, "关闭", kind="secondary", padx=8, pady=1,
+                              font_size=8, command=self._menu)
+        self.btn.pack(side="left", padx=(S(3), S(0)), pady=S(2))
+        self.title = tk.Label(bar, text="", bg=CARD, fg=MUTED,
+                              font=(FONT, 8))
+        self.title.pack(side="left", padx=(S(8), S(0)))
+        close = tk.Label(bar, text="✕", bg=CARD, fg=MUTED, font=(FONT, 9),
+                         cursor="hand2")
+        close.pack(side="right", padx=S(8))
+        close.bind("<Button-1>", lambda _e: self.set_channel(0))
+
+    def _menu(self):
+        total = self.app._channel_total()
+        used = {c.channel for c in self.app.pv_cells if c is not self}
+        if self._menu_widget is not None:
+            try:
+                self._menu_widget.destroy()
+            except tk.TclError:
+                pass
+        menu = tk.Menu(self.frame, tearoff=0, bd=0, relief="flat",
+                       bg="#ffffff", fg=TEXT, activebackground=SELECTED_BG,
+                       activeforeground=TEXT, font=(FONT, 9))
+        for n in range(1, total + 1):
+            label = f"通道 {n}" + ("  · 已用" if n in used else "")
+            menu.add_command(label=label,
+                             command=lambda k=n: self.set_channel(k))
+        menu.add_separator()
+        menu.add_command(label="关闭", command=lambda: self.set_channel(0))
+        self._menu_widget = menu
+        menu.tk_popup(
+            self.btn.winfo_rootx(),
+            self.btn.winfo_rooty() + self.btn.winfo_height())
+
+    def set_channel(self, channel, save=True):
+        self.channel = max(0, int(channel or 0))
+        self.btn.config(text=f"通道 {self.channel}" if self.channel else "关闭")
+        if self.app.preview_on:
+            self.stop()
+            self.start()
+        else:
+            self.show_idle()
+        if save:
+            self.app._save_preview()
+
+    def start(self):
+        self.stop()
+        if not self.channel:
+            self.show_idle()
+            return
+        w, h = PV_CELL_SIZE.get(self.app.pv_layout, (440, 248))
+        fps = PV_FPS.get(self.app.pv_layout, 5)
+        main_path = core.capture_paths(self.channel - 1)[0]
+        cmd = [
+            paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+            "-rtsp_transport", "tcp", "-i",
+            f"rtsp://127.0.0.1:8554/{main_path}",
+            "-an", "-vf",
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+            "-r", str(fps), "-f", "image2pipe", "-vcodec", "png", "-",
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW)
+        except OSError as exc:
+            self.show_text(f"无法启动 ffmpeg\n{exc}")
+            return
+        self.view.config(image="", text="正在连接", fg="#767e88")
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        sig = b"\x89PNG\r\n\x1a\n"
+        buf = b""
+        proc = self.proc
+        while proc and proc.poll() is None:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > 4 * 1024 * 1024:
+                buf = buf[-1024 * 1024:]
+            while True:
+                start = buf.find(sig)
+                if start < 0:
+                    break
+                end = buf.find(b"IEND", start)
+                if end < 0:
+                    break
+                end += 12
+                frame = buf[start:end]
+                buf = buf[end:]
+                try:
+                    self.q.put_nowait(frame)
+                except queue.Full:
+                    try:
+                        self.q.get_nowait()
+                        self.q.put_nowait(frame)
+                    except queue.Empty:
+                        pass
+
+    def pump(self):
+        try:
+            frame = self.q.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            photo = tk.PhotoImage(data=frame)
+        except tk.TclError:
+            return
+        self.photo = photo
+        self.view.config(image=photo, text="")
+
+    def stop(self):
+        self.q = queue.Queue(maxsize=2)
+        proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def show_idle(self):
+        self.photo = None
+        self.view.config(image="", text="无信号" if self.channel else "")
+
+    def show_text(self, text):
+        self.photo = None
+        self.view.config(image="", text=text, fg="#767e88")
+
+    def destroy(self):
+        self.stop()
+        if self._menu_widget is not None:
+            try:
+                self._menu_widget.destroy()
+            except tk.TclError:
+                pass
+        self.frame.destroy()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -655,6 +1563,13 @@ class App:
         self.forms = {}
         self.form_data = {}
         self.form_dirty = {"gb28181": False, "onvif": False}
+        self.device_lists = {"video": [], "audio": []}
+        self.capture_info = {}
+        self.proto_icons = {}
+        for key in ("rtsp", "onvif", "gb28181"):
+            for on in (True, False):
+                self.proto_icons[(key, on)] = load_protocol_icon(
+                    key, on, S(24))
 
         self.log_name = "gb28181"
         self.log_auto = True
@@ -662,10 +1577,10 @@ class App:
         self.log_seq = 0
         self.log_last_fetch = 0
 
-        self.preview_proc = None
-        self.preview_q = queue.Queue(maxsize=2)
-        self.preview_img = None
         self.preview_on = False
+        self.pv_layout = 0
+        self.pv_cells = []
+        self._pv_saved_cells = []
         self.minimized = False
 
         self.ptz_speed = 0.6
@@ -682,9 +1597,10 @@ class App:
             except tk.TclError:
                 pass
         root.configure(bg=BG)
-        root.geometry(f"{S(920)}x{S(640)}")
+        root.geometry(f"{S(920)}x{S(700)}")
         root.minsize(S(820), S(600))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.report_callback_exception = self._on_ui_error
         root.bind("<Unmap>", self._on_unmap)
         root.bind("<Map>", self._on_map)
 
@@ -692,6 +1608,9 @@ class App:
         self._center()
         self._start_poll()
         self.root.after(200, self._tick)
+        core.start_capture_supervisor()
+        self.root.after(1500, self._adopt_running_capture)
+        self.root.after(2600, self._take_over_services)
 
         self.tray = None
         self._last_tip = ""
@@ -701,11 +1620,58 @@ class App:
 
     # ---------------- 布局 ----------------
 
+    def _adopt_running_capture(self):
+        """上次残留的采集由本次进程接管，之后才有故障自动恢复。"""
+        def work():
+            try:
+                core.adopt_capture()
+            except Exception as exc:  # noqa: BLE001
+                log(f"[capture] 接管异常：{exc}")
+            self.root.after(0, self._render_capture_state)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _take_over_services(self):
+        """把上次残留的 ONVIF / GB 进程换成本进程启动的实例。"""
+        def work():
+            try:
+                status = core.status(force=True)
+                services = status.get("services") or {}
+                for name in ("onvif", "gb28181"):
+                    if (services.get(name) or {}).get("running") \
+                            and not core._service_owned(name):
+                        core.start_service(name)
+                core.invalidate_status()
+                self.status = core.status(force=True)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[takeover] 服务接管失败：{exc}")
+            self.root.after(0, self._render_status)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_ui_error(self, exc_type, exc, tb):
+        """Tk 回调异常：打包后没有 stderr，必须自己落盘。"""
+        import traceback
+        log("[ui] 界面回调异常\n"
+            + "".join(traceback.format_exception(exc_type, exc, tb)).rstrip())
+        if time.time() - getattr(self, "_ui_error_at", 0.0) < 30:
+            return
+        self._ui_error_at = time.time()
+        if hasattr(self, "cfg_hint"):
+            try:
+                self.cfg_hint.config(
+                    text="界面出现异常，已记录到 logs/shell.log", fg=BAD)
+            except tk.TclError:
+                pass
+
     def _center(self):
         self.root.update_idletasks()
-        w, h = S(920), S(640)
+        w, h = S(920), S(700)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        # 小屏（如 1366x768）上给任务栏留出空间
+        w = min(w, sw - S(40))
+        h = min(h, sh - S(80))
         self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(20, (sh - h) // 3)}")
 
     def _on_unmap(self, event):
@@ -873,6 +1839,8 @@ class App:
             self.start_preview()
         if name == "traffic":
             self._render_traffic()
+        if name == "access":
+            self._render_access()
         if name == "config":
             self._load_config("gb28181")
 
@@ -953,11 +1921,12 @@ class App:
             if idx:
                 tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
             name, desc = SERVICE_META[key]
-            dot = tk.Label(grid, text="●", bg=CARD, fg=IDLE, font=("Segoe UI", 11))
-            dot.grid(row=idx, column=0, sticky="w", pady=S(7))
+            icon = tk.Label(grid, bg=CARD, bd=0)
+            icon.config(image=self.proto_icons.get((key, False), ""))
+            icon.grid(row=idx, column=0, sticky="w", pady=S(6))
 
             box = tk.Frame(grid, bg=CARD)
-            box.grid(row=idx, column=1, sticky="w", padx=(S(8), S(18)))
+            box.grid(row=idx, column=1, sticky="w", padx=(S(12), S(18)))
             tk.Label(box, text=name, bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
                      anchor="w").pack(anchor="w")
             tk.Label(box, text=desc, bg=CARD, fg=MUTED, font=(FONT, 8),
@@ -976,8 +1945,8 @@ class App:
                 kind="secondary", width=5, font_size=8, padx=10, pady=3,
             )
             btn.grid(row=idx, column=4, sticky="e")
-            self.svc_rows[key] = {"dot": dot, "state": state, "detail": detail,
-                                  "btn": btn}
+            self.svc_rows[key] = {"icon": icon, "state": state,
+                                  "detail": detail, "btn": btn}
 
         actions = tk.Frame(p, bg=BG)
         actions.pack(fill="x", pady=(S(14), S(0)))
@@ -987,10 +1956,51 @@ class App:
                                          kind="danger")
         self.btn_stop_all.pack(side="left", padx=S(8))
 
+        # 采集运行情况：只在多路或中断时出现，单路正常不占位
+        self.cap_row = tk.Frame(p, bg=BG)
+        self.cap_dot = tk.Label(self.cap_row, text="●", bg=BG, fg=IDLE,
+                                font=("Segoe UI", 10))
+        self.cap_dot.pack(side="left")
+        tk.Label(self.cap_row, text="采集", bg=BG, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(side="left", padx=(S(6), S(10)))
+        self.cap_state = tk.Label(self.cap_row, text="", bg=BG, fg=MUTED,
+                                  font=(FONT, 9))
+        self.cap_state.pack(side="left")
+        self.cap_detail = tk.Label(self.cap_row, text="", bg=BG, fg=MUTED,
+                                   font=(MONO, 8))
+        self.cap_detail.pack(side="left", padx=(S(10), S(0)))
+        self.btn_cap_retry = FlatButton(
+            self.cap_row, "重试", kind="secondary", padx=10, pady=3,
+            font_size=8, command=self.on_retry_capture)
+        self.btn_cap_retry.pack(side="right")
+
+        self.rec_row = tk.Frame(p, bg=BG)
+        rec = self.rec_row
+        rec.pack(fill="x", pady=(S(10), S(0)))
+        self.rec_dot = tk.Label(rec, text="●", bg=BG, fg=IDLE,
+                                font=("Segoe UI", 10))
+        self.rec_dot.pack(side="left")
+        tk.Label(rec, text="本地录像", bg=BG, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(side="left", padx=(S(6), S(10)))
+        self.rec_state = tk.Label(rec, text="未录像", bg=BG, fg=MUTED,
+                                  font=(FONT, 9))
+        self.rec_state.pack(side="left")
+        self.rec_detail = tk.Label(rec, text="", bg=BG, fg=MUTED,
+                                   font=(MONO, 8))
+        self.rec_detail.pack(side="left", padx=(S(10), S(0)))
+        self.btn_rec_dir = FlatButton(
+            rec, "打开目录", kind="secondary", padx=10, pady=3,
+            font_size=8, command=self.open_record_dir)
+        self.btn_rec_dir.pack(side="right")
+        self.btn_record = FlatButton(
+            rec, "开始录像", kind="secondary", padx=12, pady=3,
+            font_size=8, command=self.on_toggle_record)
+        self.btn_record.pack(side="right", padx=(0, S(8)))
+
         info = self._card(p, pady=(16, 0))
         row = tk.Frame(info, bg=CARD)
         row.pack(fill="x", padx=S(16), pady=S(12))
-        self.info_ip = self._info_item(row, "本机地址", "-")
+        self.info_ip = self._info_item(row, "局域网地址", "-")
         self.info_run = self._info_item(row, "设备时间", "-")
         self.info_ver = self._info_item(row, "运行模式", "本地直连")
 
@@ -999,6 +2009,72 @@ class App:
                  bg=BG, fg=MUTED, font=(FONT, 8), anchor="w").pack(
             fill="x", pady=(S(4), S(0)))
         return page
+
+    def _render_capture_state(self):
+        """采集运行情况：单路正常时不占位，多路或中断时才出现。"""
+        if not hasattr(self, "cap_row"):
+            return
+        health = core.capture_health()
+        total = int(health.get("total") or 0)
+        running = int(health.get("running") or 0)
+        down = health.get("down") or []
+        if not total or (total <= 1 and not down):
+            if self.cap_row.winfo_manager():
+                self.cap_row.pack_forget()
+            return
+        if not self.cap_row.winfo_manager():
+            self.cap_row.pack(fill="x", pady=(S(10), S(0)),
+                              before=self.rec_row)
+
+        if running == total:
+            self.cap_dot.config(fg=OK)
+            self.cap_state.config(text=f"{total} 路运行", fg=TEXT)
+        else:
+            self.cap_dot.config(fg=BAD)
+            self.cap_state.config(text=f"{running} / {total} 路运行", fg=BAD)
+
+        stopped = [c for c in down if c.get("stopped")]
+        if stopped:
+            names = "、".join(f"通道 {c['index'] + 1}" for c in stopped)
+            self.cap_detail.config(text=f"{names} 已停止", fg=BAD)
+            self.btn_cap_retry.pack(side="right")
+        elif down:
+            names = "、".join(f"通道 {c['index'] + 1}" for c in down)
+            self.cap_detail.config(text=f"{names} 恢复中", fg=MUTED)
+            self.btn_cap_retry.pack_forget()
+        else:
+            restored = int(health.get("restarts") or 0)
+            self.cap_detail.config(
+                text=f"已自动恢复 {restored} 次" if restored else "", fg=MUTED)
+            self.btn_cap_retry.pack_forget()
+
+    def on_retry_capture(self):
+        """手动重新拉起采集，并清零自动恢复计数。"""
+        if getattr(self, "busy", False):
+            return
+        self.btn_cap_retry.set_loading("重试中")
+
+        def work():
+            error = None
+            try:
+                core.kill_ffmpeg_capture()
+                core.reset_capture_guard()
+                core.mark_capture_stopping(False)
+                core.start_capture()
+                core.invalidate_status()
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+            self.root.after(0, lambda: self._retry_capture_done(error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _retry_capture_done(self, error):
+        self.btn_cap_retry.stop_loading()
+        if error:
+            self.cfg_hint.config(text=f"采集重启失败：{error}", fg=BAD)
+        else:
+            self.cfg_hint.config(text="采集已重新启动。", fg=OK)
+        self._render_capture_state()
 
     def _info_item(self, parent, title, value):
         box = tk.Frame(parent, bg=CARD)
@@ -1009,6 +2085,105 @@ class App:
                        anchor="w")
         val.pack(anchor="w", pady=(S(2), S(0)))
         return val
+
+    # ---------------- 本地录像 ----------------
+
+    def on_toggle_record(self):
+        active = getattr(self, "recording_active", False)
+        self.btn_record.set_loading("停止中" if active else "启动中")
+
+        def work():
+            error = None
+            try:
+                if active:
+                    core.stop_recording()
+                else:
+                    core.start_recording()
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+            status = core.recording_status()
+            self.root.after(0, lambda: self._record_done(error, status))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _record_done(self, error, status):
+        self.btn_record.stop_loading()
+        if error:
+            self.cfg_hint.config(text=f"录像操作失败：{error}", fg=BAD)
+            messagebox.showerror("CamSimGBS", error, parent=self.root)
+        else:
+            self.cfg_hint.config(text="录像配置已生效。", fg=OK)
+        self._apply_recording(status)
+
+    def _apply_recording_config(self):
+        self.cfg_hint.config(text="正在应用录像配置…", fg=MUTED)
+
+        def work():
+            active = core.recording_active()
+            error = None
+            try:
+                if active:
+                    core.stop_recording()
+                    core.start_recording()
+                else:
+                    core.cleanup_records()
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+            status = core.recording_status()
+            self._rec_at = 0
+            self.root.after(0, lambda: self._record_done(error, status))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _recording_plan(self):
+        """全天模式自动开录，并定期清理过期/超量录像。"""
+        try:
+            if core.ensure_recording():
+                self.root.after(0, self._fetch_recording)
+        except Exception:  # noqa: BLE001
+            pass
+        now = time.time()
+        if now - getattr(self, "_rec_clean_at", 0) > 300:
+            self._rec_clean_at = now
+            try:
+                core.cleanup_records()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def open_record_dir(self):
+        target = core.record_dir()
+        os.makedirs(target, exist_ok=True)
+        os.startfile(target)
+
+    def _fetch_recording(self):
+        try:
+            status = core.recording_status()
+        except Exception:  # noqa: BLE001
+            return
+        self.root.after(0, lambda: self._apply_recording(status))
+
+    def _apply_recording(self, status):
+        if not hasattr(self, "rec_state"):
+            return
+        self.recording_active = bool(status.get("active"))
+        segments = int(status.get("segments", 0))
+        limit = float(status.get("max_gb") or 0)
+        detail = f"{segments} 段 · {fmt_bytes(status.get('bytes', 0))}"
+        if limit:
+            detail += f" / {limit:g} GB"
+        if self.recording_active:
+            self.rec_dot.config(fg=BAD)
+            self.rec_state.config(text="录像中", fg=TEXT)
+            detail += f" · {fmt_duration(status.get('seconds', 0))}"
+            self.btn_record.config(text="停止录像")
+        else:
+            self.rec_dot.config(fg=IDLE)
+            self.rec_state.config(text="未录像", fg=MUTED)
+            free = float(status.get("disk_free_gb") or 0)
+            if free:
+                detail += f" · 剩余 {free:.0f} GB"
+            self.btn_record.config(text="开始录像")
+        self.rec_detail.config(text=detail)
 
     # ---------------- 云台 ----------------
 
@@ -1157,10 +2332,8 @@ class App:
             return resp.read().decode("utf-8", "ignore")
 
     def _gb_control(self, payload):
-        with socket.create_connection(GB_CONTROL, timeout=4) as s:
-            s.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
-            s.settimeout(4)
-            return s.recv(8192).decode("utf-8", "ignore")
+        resp = core.gb_control(payload)
+        return "已发送" if resp.get("ok", True) else "失败"
 
     def _ptz_async(self, fn, ok_text):
         self.ptz_hint.config(text="发送中…")
@@ -1332,107 +2505,88 @@ class App:
 
     # ---------------- 预览 ----------------
 
+    # ---------------- 实时预览（监控墙） ----------------
+
     def _page_preview(self):
         page = self._page()
         p = page.inner
         self._heading(p, "实时预览", "来自本机 RTSP，切换页面会自动停止拉流。")
 
-        frame = tk.Frame(p, bg=BLACK, highlightbackground=LINE, highlightthickness=1)
-        frame.pack(fill="both", expand=True, pady=(S(14), S(0)))
-
-        self.preview_icon = load_ui_icon("camera-off", "empty", S(48))
-        self.preview_lbl = tk.Label(
-            frame, text="", bg=BLACK, fg="#8b939c", font=(FONT, 10),
-            image=self.preview_icon, compound="top", justify="center")
-        self.preview_lbl.pack(fill="both", expand=True)
-        self.preview_spin_frames = []
-        self.preview_spin_index = 0
-        self.preview_spin_job = None
-        self._preview_empty()
-
         bar = tk.Frame(p, bg=BG)
         bar.pack(fill="x", pady=(S(10), S(0)))
-        self.btn_preview = self._button(bar, "停止预览", self.toggle_preview)
-        self.btn_preview.pack(side="left")
-        self.preview_info = tk.Label(bar, text="", bg=BG, fg=MUTED, font=(MONO, 8))
-        self.preview_info.pack(side="left", padx=S(12))
+        self.pv_buttons = {}
+        for count in PV_LAYOUTS:
+            btn = FlatButton(
+                bar, str(count), kind="segment", padx=13, pady=3, font_size=8,
+                command=lambda n=count: self.set_preview_layout(n))
+            btn.pack(side="left", padx=(S(0), S(6)))
+            self.pv_buttons[count] = btn
+
+        self.btn_preview = self._button(bar, "开始预览", self.toggle_preview,
+                                        primary=True)
+        self.btn_preview.pack(side="right")
+        self.preview_info = tk.Label(bar, text="", bg=BG, fg=MUTED,
+                                     font=(MONO, 8))
+        self.preview_info.pack(side="right", padx=S(12))
+
+        self.pv_wall = tk.Frame(p, bg=BG)
+        self.pv_wall.pack(fill="both", expand=True, pady=(S(10), S(0)))
+        self.pv_cells = []
+        self.pv_layout = 0
+        layout, cells = load_preview_layout()
+        self._pv_saved_cells = cells
+        self.set_preview_layout(layout)
+        self._pv_saved_cells = []
         return page
 
-    def _preview_empty(self, text="无信号"):
-        self._preview_stop_spin()
-        self.preview_lbl.config(
-            image=self.preview_icon, text=f"\n{text}", compound="top")
-
-    def _preview_loading(self):
-        if not self.preview_spin_frames:
-            self.preview_spin_frames = load_spinner_frames("muted", S(32))
-        self.preview_spin_index = 0
-        self.preview_lbl.config(text="\n正在连接 RTSP", compound="top")
-        self._preview_spin()
-
-    def _preview_spin(self):
-        if not self.preview_spin_frames:
+    def set_preview_layout(self, count):
+        """切换分屏：已选通道保留，新增格子按顺序补通道。"""
+        count = count if count in PV_LAYOUTS else 1
+        if count == self.pv_layout:
             return
-        self.preview_lbl.config(
-            image=self.preview_spin_frames[self.preview_spin_index])
-        self.preview_spin_index = ((self.preview_spin_index + 1)
-                                   % len(self.preview_spin_frames))
-        self.preview_spin_job = self.preview_lbl.after(80, self._preview_spin)
+        was_on = self.preview_on
+        self.stop_preview()
+        self.pv_layout = count
+        for key, btn in self.pv_buttons.items():
+            btn.set_selected(key == count)
+        for cell in self.pv_cells:
+            cell.destroy()
+        self.pv_cells = []
 
-    def _preview_stop_spin(self):
-        if self.preview_spin_job is not None:
-            try:
-                self.preview_lbl.after_cancel(self.preview_spin_job)
-            except tk.TclError:
-                pass
-            self.preview_spin_job = None
+        cols, rows = PV_LAYOUTS[count]
+        for i in range(cols):
+            self.pv_wall.columnconfigure(i, weight=1, uniform="pv")
+        for i in range(rows):
+            self.pv_wall.rowconfigure(i, weight=1, uniform="pv")
+        for i in range(cols * rows):
+            cell = WallCell(self, self.pv_wall, i)
+            cell.frame.grid(row=i // cols, column=i % cols,
+                            sticky="nsew", padx=S(2), pady=S(2))
+            self.pv_cells.append(cell)
+        self._fill_preview_channels()
+        self._save_preview()
+        if was_on:
+            self.start_preview()
 
-    def start_preview(self):
-        if self.preview_on:
-            return
-        if not core.tcp_open(8554):
-            self._preview_empty("RTSP 未运行\n先启动 RTSP 服务")
-            if hasattr(self, "btn_preview"):
-                self.btn_preview.config(text="开始预览")
-            return
-        self.preview_on = True
-        self.btn_preview.config(text="停止预览")
-        self._preview_loading()
-        cmd = [
-            paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-i", "rtsp://127.0.0.1:8554/live",
-            "-an", "-vf", "scale=800:-2", "-r", "6",
-            "-f", "image2pipe", "-vcodec", "png", "-",
-        ]
+    def _fill_preview_channels(self):
+        """默认按通道顺序填满，多余的格子留空。"""
+        total = self._channel_total()
+        saved = list(getattr(self, "_pv_saved_cells", []))
+        for i, cell in enumerate(self.pv_cells):
+            want = saved[i] if i < len(saved) else 0
+            if not want:
+                want = i + 1 if i + 1 <= total else 0
+            cell.set_channel(want if 0 <= want <= total else 0, save=False)
+
+    def _channel_total(self):
         try:
-            self.preview_proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except OSError as exc:
-            self.preview_on = False
-            self._preview_empty(f"无法启动 ffmpeg\n{exc}")
-            return
-        threading.Thread(target=self._preview_reader, daemon=True).start()
-        self.root.after(50, self._preview_tick)
+            return max(1, len(core.source_channels()))
+        except Exception:  # noqa: BLE001
+            return 1
 
-    def stop_preview(self):
-        self.preview_on = False
-        proc, self.preview_proc = self.preview_proc, None
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-        self.preview_img = None
-        if hasattr(self, "preview_lbl"):
-            self._preview_empty()
-        if hasattr(self, "btn_preview"):
-            self.btn_preview.config(text="开始预览")
+    def _save_preview(self):
+        save_preview_layout(self.pv_layout,
+                            [c.channel for c in self.pv_cells])
 
     def toggle_preview(self):
         if self.preview_on:
@@ -1440,65 +2594,35 @@ class App:
         else:
             self.start_preview()
 
-    def _preview_reader(self):
-        sig = b"\x89PNG\r\n\x1a\n"
-        buf = b""
-        proc = self.preview_proc
-        if not proc or not proc.stdout:
+    def start_preview(self):
+        if self.preview_on:
             return
-        while self.preview_on and proc.poll() is None:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            buf += chunk
-            if len(buf) > 8 * 1024 * 1024:
-                buf = buf[-1024 * 1024:]
-            while True:
-                start = buf.find(sig)
-                if start < 0:
-                    break
-                end = buf.find(b"IEND", start)
-                if end < 0:
-                    break
-                end += 12
-                frame = buf[start:end]
-                buf = buf[end:]
-                try:
-                    self.preview_q.put_nowait(frame)
-                except queue.Full:
-                    try:
-                        self.preview_q.get_nowait()
-                        self.preview_q.put_nowait(frame)
-                    except queue.Empty:
-                        pass
+        if not core.tcp_open(8554):
+            for cell in self.pv_cells:
+                cell.show_text("RTSP 未运行\n先启动 RTSP 服务")
+            return
+        self.preview_on = True
+        self.btn_preview.config(text="停止预览")
+        for cell in self.pv_cells:
+            cell.start()
+        self.root.after(60, self._preview_tick)
+
+    def stop_preview(self):
+        self.preview_on = False
+        for cell in self.pv_cells:
+            cell.stop()
+        if hasattr(self, "btn_preview"):
+            self.btn_preview.config(text="开始预览")
+        if hasattr(self, "preview_info"):
+            self.preview_info.config(text="")
 
     def _preview_tick(self):
         if not self.preview_on:
             return
-        if self.minimized:
-            try:
-                self.preview_q.get_nowait()
-            except queue.Empty:
-                pass
-            self.root.after(200, self._preview_tick)
-            return
-        try:
-            frame = self.preview_q.get_nowait()
-        except queue.Empty:
-            frame = None
-        if frame:
-            try:
-                img = tk.PhotoImage(data=frame)
-                self.preview_img = img
-                self._preview_stop_spin()
-                self.preview_lbl.config(image=img, text="", compound="top")
-                self.preview_info.config(
-                    text=f"{img.width()}×{img.height()} · {time.strftime('%H:%M:%S')}"
-                )
-            except tk.TclError:
-                pass
-        if self.preview_on:
-            self.root.after(60, self._preview_tick)
+        if not self.minimized:
+            for cell in self.pv_cells:
+                cell.pump()
+        self.root.after(60, self._preview_tick)
 
     # ---------------- 链路流量 ----------------
 
@@ -1687,36 +2811,9 @@ class App:
         p = page.inner
         self._heading(p, "接入信息", "把地址填到上级平台，或直接复制给联调同事。")
 
-        card = self._card(p)
-        self.access_vars = {}
-        rows = [
-            ("rtsp", "RTSP", "rtsp://{ip}:8554/live"),
-            ("sub", "副码流", "rtsp://{ip}:8554/live_sub"),
-            ("onvif", "ONVIF", "http://{ip}:8000/onvif/device_service"),
-            ("events", "事件", "http://{ip}:8000/onvif/events_service"),
-            ("snapshot", "快照", "http://{ip}:8000/snapshot.jpg"),
-            ("user", "ONVIF 账号", ""),
-            ("pass", "ONVIF 密码", ""),
-        ]
-        for idx, (key, label, tmpl) in enumerate(rows):
-            if idx:
-                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
-            row = tk.Frame(card, bg=CARD)
-            row.pack(fill="x", padx=S(16), pady=S(9))
-            tk.Label(row, text=label, bg=CARD, fg=MUTED, width=12, anchor="w",
-                     font=(FONT, 9)).pack(side="left", padx=(0, S(6)))
-            var = tk.StringVar()
-            entry = tk.Entry(row, textvariable=var, relief="flat", bd=0,
-                             bg="#f7f8fa", fg=TEXT, font=(MONO, 9),
-                             highlightthickness=1, highlightbackground=LINE,
-                             readonlybackground="#f7f8fa")
-            entry.insert(0, self._access_value(key, "-"))
-            entry.config(state="readonly")
-            entry.pack(side="left", fill="x", expand=True, ipady=S(4))
-            self._button(row, "复制", lambda v=var: self.copy(v.get()),
-                         padx=10, pady=3, icon="copy").pack(
-                side="left", padx=(S(8), S(0)))
-            self.access_vars[key] = (var, entry)
+        self.access_holder = tk.Frame(p, bg=BG)
+        self.access_holder.pack(fill="x")
+        self._render_access()
 
         gb = self._card(p, pady=(16, 0))
         head = tk.Frame(gb, bg=CARD)
@@ -1753,34 +2850,101 @@ class App:
         tip.pack(fill="x", pady=(S(10), S(0)))
         return page
 
-    def _access_value(self, key, ip):
-        """接入页各项的展示值，随配置变化。"""
-        cfg = getattr(self, "_onvif_cfg_cache", None)
-        if cfg is None:
-            try:
-                cfg = core.onvif_config()
-            except Exception:  # noqa: BLE001
-                cfg = {}
-        ra = cfg.get("rtsp_auth") or {}
-        prefix = ""
-        if ra.get("enabled") and ra.get("username"):
-            prefix = (f"{urllib.parse.quote(str(ra['username']), safe='')}:"
-                      f"{urllib.parse.quote(str(ra.get('password', '')), safe='')}@")
-        if key == "rtsp":
-            return f"rtsp://{prefix}{ip}:8554/live"
-        if key == "sub":
-            return f"rtsp://{prefix}{ip}:8554/live_sub"
-        if key == "onvif":
-            return f"http://{ip}:8000/onvif/device_service"
-        if key == "events":
-            return f"http://{ip}:8000/onvif/events_service"
-        if key == "snapshot":
-            return f"http://{ip}:8000/snapshot.jpg"
-        if key == "user":
-            return str((cfg.get("auth") or {}).get("username", ""))
-        if key == "pass":
-            return str((cfg.get("auth") or {}).get("password", ""))
+    def _access_ip(self):
+        ip = (self.status or {}).get("ip") if self.status else ""
+        return ip or core.detect_ip()
+
+    def _rtsp_prefix(self):
+        cfg = core.onvif_config()
+        auth = cfg.get("rtsp_auth") or {}
+        if auth.get("enabled") and auth.get("username"):
+            return (f"{urllib.parse.quote(str(auth['username']), safe='')}:"
+                    f"{urllib.parse.quote(str(auth.get('password', '')), safe='')}@")
         return ""
+
+    @staticmethod
+    def _profile_token(index, sub=False):
+        if index == 0:
+            return "Profile_Sub" if sub else "Profile_Main"
+        n = index + 1
+        return f"Profile_Ch{n}_Sub" if sub else f"Profile_Ch{n}"
+
+    def _render_access(self):
+        """接入页随通道数重建：单路沿用两行，多路按通道展开。"""
+        holder = getattr(self, "access_holder", None)
+        if holder is None:
+            return
+        for child in holder.winfo_children():
+            child.destroy()
+        self.access_vars = {}
+
+        ip = self._access_ip()
+        prefix = self._rtsp_prefix()
+        cfg = core.onvif_config()
+        sub_on = bool((cfg.get("sub_stream") or {}).get("enabled", True))
+        channels = core.source_channels()
+        count = len(channels)
+
+        stream_card = self._card(holder, pady=(14, 0))
+        rows = []
+        if count == 1:
+            rows.append(("rtsp", "RTSP", "rtsp://{prefix}{ip}:8554/live"))
+            if sub_on:
+                rows.append(("sub", "副码流", "rtsp://{prefix}{ip}:8554/live_sub"))
+        else:
+            for index in range(count):
+                main, sub = core.capture_paths(index)
+                rows.append((f"ch{index}m", f"通道 {index + 1} 主",
+                             f"rtsp://{{prefix}}{{ip}}:8554/{main}",
+                             self._profile_token(index)))
+                if sub_on:
+                    rows.append((f"ch{index}s", "副",
+                                 f"rtsp://{{prefix}}{{ip}}:8554/{sub}",
+                                 self._profile_token(index, sub=True)))
+        self._access_card_rows(stream_card, rows, ip, prefix)
+
+        device_card = self._card(holder, pady=(12, 0))
+        device_rows = [
+            ("onvif", "ONVIF", "http://{ip}:8000/onvif/device_service"),
+            ("events", "事件", "http://{ip}:8000/onvif/events_service"),
+            ("snapshot", "快照", "http://{ip}:8000/snapshot.jpg"),
+            ("user", "ONVIF 账号", ""),
+            ("pass", "ONVIF 密码", ""),
+        ]
+        self._access_card_rows(device_card, device_rows, ip, prefix)
+
+    def _access_card_rows(self, card, rows, ip, prefix):
+        for idx, row_data in enumerate(rows):
+            key, label, tmpl = row_data[0], row_data[1], row_data[2]
+            profile = row_data[3] if len(row_data) > 3 else ""
+            if idx:
+                tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=S(16))
+            row = tk.Frame(card, bg=CARD)
+            row.pack(fill="x", padx=S(16), pady=S(8))
+            tk.Label(row, text=label, bg=CARD, fg=MUTED, width=12, anchor="w",
+                     font=(FONT, 9)).pack(side="left", padx=(0, S(6)))
+            if tmpl:
+                value = tmpl.format(ip=ip, prefix=prefix)
+            elif key == "user":
+                value = str((core.onvif_config().get("auth") or {})
+                            .get("username", ""))
+            else:
+                value = str((core.onvif_config().get("auth") or {})
+                            .get("password", ""))
+            var = tk.StringVar(value=value)
+            entry = tk.Entry(row, textvariable=var, relief="flat", bd=0,
+                             bg="#f7f8fa", fg=TEXT, font=(MONO, 9),
+                             highlightthickness=1, highlightbackground=LINE,
+                             readonlybackground="#f7f8fa")
+            entry.config(state="readonly")
+            entry.pack(side="left", fill="x", expand=True, ipady=S(4))
+            self._button(row, "复制", lambda v=var: self.copy(v.get()),
+                         padx=10, pady=3, icon="copy").pack(
+                side="left", padx=(S(8), S(0)))
+            if profile:
+                tk.Label(row, text=profile, bg=CARD, fg=MUTED,
+                         font=(MONO, 8)).pack(side="right", padx=(S(8), S(0)))
+            self.access_vars[key] = (var, entry)
 
     def copy(self, text):
         self.root.clipboard_clear()
@@ -1794,11 +2958,17 @@ class App:
     def copy_gb(self):
         s = self.status or {}
         svc = (s.get("services") or {}).get("gb28181") or {}
-        text = (
-            f"平台 {svc.get('server', '')}，"
-            f"设备ID {svc.get('device_id', '')}，"
-            f"通道ID {svc.get('channel_id', '')}"
-        )
+        channels = svc.get("channels") or []
+        server = svc.get("server", "")
+        if len(channels) > 1:
+            lines = [f"平台 {server}（IPC 独立设备 {len(channels)} 台）"]
+            for i, c in enumerate(channels, 1):
+                lines.append(f"设备{i} {c.get('device_id', '')}"
+                             f"  通道ID {c.get('device_id', '')}")
+            text = "\n".join(lines)
+        else:
+            text = (f"平台 {server}，设备ID {svc.get('device_id', '')}，"
+                    f"通道ID {svc.get('channel_id', '')}")
         self.copy(text)
 
     # ---------------- 配置 ----------------
@@ -1811,22 +2981,72 @@ class App:
         seg = tk.Frame(p, bg=BG)
         seg.pack(fill="x", pady=(S(14), S(0)))
         self.cfg_tabs = {}
-        for key, label in (("gb28181", "GB28181"), ("onvif", "ONVIF")):
+        for key, label in (("gb28181", "GB28181"), ("onvif", "ONVIF"),
+                           ("recording", "录像"), ("network", "网络"),
+                           ("alarm", "报警")):
             btn = FlatButton(
                 seg, label, kind="segment", padx=16, pady=5,
                 command=lambda k=key: self._load_config(k))
             btn.pack(side="left", padx=(S(0), S(6)))
             self.cfg_tabs[key] = btn
 
-        # 参数区两列铺满，字段数量按默认窗口高度设计，不放滚动条
-        holder = tk.Frame(p, bg=BG)
-        holder.pack(fill="both", expand=True, pady=(S(12), S(0)))
+        # 采集设备（全局）：RTSP / ONVIF / GB28181 共用同一路采集。
+        # 只在涉及出流的标签里显示，录像/网络/报警不需要重复占位。
+        self.device_card = tk.Frame(p, bg=CARD, highlightbackground=LINE,
+                                    highlightthickness=1, bd=0)
+        self.device_card.pack(fill="x", pady=(S(10), S(0)))
+        dev_inner = tk.Frame(self.device_card, bg=CARD)
+        dev_inner.pack(fill="x", padx=S(12), pady=S(7))
+        dev_top = tk.Frame(dev_inner, bg=CARD)
+        dev_top.pack(fill="x")
+        tk.Label(dev_top, text="采集设备", bg=CARD, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(side="left")
+        tk.Label(dev_top, text="三种协议共用，选择后立即生效",
+                 bg=CARD, fg=MUTED, font=(FONT, 8)).pack(
+            side="left", padx=(S(8), S(0)))
+        self.btn_devices = FlatButton(
+            dev_top, "刷新设备", kind="secondary", padx=10, pady=2,
+            command=self.refresh_devices)
+        self.btn_devices.pack(side="right")
+
+        self.chan_list = tk.Frame(dev_inner, bg=CARD)
+        self.chan_list.pack(fill="x", pady=(S(6), S(0)))
+
+        self.chan_footer = tk.Frame(dev_inner, bg=CARD)
+        self.chan_footer.pack(fill="x", pady=(S(6), S(0)))
+
+        self.audio_row = tk.Frame(dev_inner, bg=CARD)
+        self.audio_row.pack(fill="x", pady=(S(4), S(0)))
+
+        self.device_info = tk.Label(
+            dev_inner, text="正在读取设备…", bg=CARD, fg=MUTED,
+            font=(FONT, 8), anchor="w", justify="left")
+        self.device_info.pack(fill="x", pady=(S(5), S(0)))
+
+        # 参数区：按分类分组，内容超出时滚动
+        wrap = tk.Frame(p, bg=BG)
+        wrap.pack(fill="both", expand=True, pady=(S(8), S(0)))
+        self.config_wrap = wrap
+        self.config_canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0, bd=0)
+        self.config_scroll = tk.Scrollbar(
+            wrap, orient="vertical", command=self.config_canvas.yview,
+            width=S(10), relief="flat", bd=0, highlightthickness=0)
+        self.config_canvas.configure(yscrollcommand=self.config_scroll.set)
+        self.config_scroll.pack(side="right", fill="y")
+        self.config_canvas.pack(side="left", fill="both", expand=True)
+        holder = tk.Frame(self.config_canvas, bg=BG)
+        self._cfg_window = self.config_canvas.create_window(
+            (0, 0), window=holder, anchor="nw")
+        holder.bind("<Configure>", self._on_cfg_frame)
+        self.config_canvas.bind("<Configure>", self._on_cfg_canvas)
+        self.config_canvas.bind("<Enter>", self._cfg_wheel_on)
+        self.config_canvas.bind("<Leave>", self._cfg_wheel_off)
         holder.grid_columnconfigure(0, weight=1, uniform="cfg")
         holder.grid_columnconfigure(1, weight=1, uniform="cfg")
         self.config_holder = holder
 
         bottom = tk.Frame(p, bg=BG)
-        bottom.pack(fill="x", pady=(S(10), S(0)))
+        bottom.pack(fill="x", pady=(S(6), S(0)))
         self.btn_save = self._button(bottom, "保存配置", self.save_config,
                                      primary=True, icon="save")
         self.btn_save.pack(side="left")
@@ -1834,10 +3054,27 @@ class App:
         self.cfg_hint.pack(side="left", padx=S(12))
         return page
 
+    def _sync_capture_card(self, which):
+        """采集设备只在涉及出流的标签显示，避免每个 tab 重复占位。"""
+        wrap = getattr(self, "config_wrap", None)
+        if wrap is None or not wrap.winfo_exists():
+            return
+        if which in ("gb28181", "onvif"):
+            if not self.device_card.winfo_ismapped():
+                self.device_card.pack(fill="x", pady=(S(10), S(0)),
+                                      before=wrap)
+        else:
+            self.device_card.pack_forget()
+
     def _load_config(self, which):
         for key, btn in self.cfg_tabs.items():
             btn.set_selected(key == which)
         self.current_cfg = which
+        self._sync_capture_card(which)
+        # 旧面板控件随子控件一起销毁，清掉引用避免刷新时访问已销毁控件
+        self.alarm_panel = None
+        self.alarm_state_label = None
+        self.channel_panel = None
         for child in self.config_holder.winfo_children():
             child.destroy()
         self.cfg_hint.config(text="加载中…")
@@ -1845,77 +3082,1016 @@ class App:
         def work():
             try:
                 data = core.load_json(f"{which}.json", {}) or {}
-                self.root.after(0, lambda: self._render_form(which, data))
+                video, audio, capture, ips = [], [], {}, []
+                if which == "onvif":
+                    video, audio, _err = core.list_dshow_devices()
+                    capture = core.read_runtime("capture.json") or {}
+                elif which == "network":
+                    ips = core.list_ipv4()
+                self.root.after(0, lambda: self._render_form(
+                    which, data, video, audio, capture, ips))
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, lambda e=exc: self.cfg_hint.config(
                     text=f"加载失败：{e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _choice_options(self, path, values):
-        if path == "codec":
-            return [("H.264", "h264"), ("H.265", "h265")]
-        return [(str(item), str(item)) for item in values]
+    def _on_cfg_frame(self, _event=None):
+        if hasattr(self, "config_canvas"):
+            self.config_canvas.configure(
+                scrollregion=self.config_canvas.bbox("all"))
 
-    def _render_form(self, which, data):
+    def _on_cfg_canvas(self, event):
+        self.config_canvas.itemconfigure(self._cfg_window, width=event.width)
+
+    def _cfg_wheel_on(self, _event=None):
+        self.config_canvas.bind_all("<MouseWheel>", self._cfg_wheel)
+
+    def _cfg_wheel_off(self, _event=None):
+        self.config_canvas.unbind_all("<MouseWheel>")
+
+    def _cfg_wheel(self, event):
+        self.config_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def refresh_devices(self):
+        """插拔摄像头后重新枚举（ffmpeg 枚举结果有 30 秒缓存）。"""
+        self.cfg_hint.config(text="正在刷新设备列表…", fg=MUTED)
+
+        def work():
+            video, audio, err = core.list_dshow_devices(refresh=True)
+            capture = core.read_runtime("capture.json") or {}
+            self.root.after(0, lambda: self._device_refreshed(
+                video, audio, capture, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _device_refreshed(self, video, audio, capture, err):
+        self.device_lists = {"video": video or [], "audio": audio or []}
+        self.capture_info = capture or {}
+        self._render_capture_panel()
+        self._update_device_info()
+        if err:
+            self.cfg_hint.config(text=f"设备枚举失败：{err}", fg=BAD)
+        else:
+            self.cfg_hint.config(text="设备列表已刷新", fg=OK)
+
+    def _device_kind(self, name):
+        if not name:
+            return "未发现"
+        low = str(name).lower()
+        if core._is_virtual(name):
+            return "虚拟"
+        if "usb" in low:
+            return "USB"
+        if "integrated" in low or "内置" in name:
+            return "内置"
+        return "采集设备"
+
+    @staticmethod
+    def _short_name(name, limit=30):
+        text = str(name or "")
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    def _device_options(self, path):
+        """下拉选项：自动 + 本机设备；配置里的设备当前不在线时也保留。"""
+        if path == "camera":
+            names = self.device_lists.get("video") or []
+            items = [("自动选择（推荐）", "auto")]
+        else:
+            names = self.device_lists.get("audio") or []
+            items = [("自动选择（推荐）", "auto"), ("不使用音频", "none")]
+
+        cfg = core.load_json("onvif.json", {}) or {}
+        current = str(cfg.get(path) or "").strip()
+        if current and current not in ("auto", "none") and current not in names:
+            items.append((f"{self._short_name(current, 20)}（当前未连接）",
+                          current))
+        for name in names:
+            label = self._short_name(name, 22)
+            if path == "camera":
+                label += f" · {self._device_kind(name)}"
+            items.append((label, name))
+        return items
+
+    # ---------------- 采集通道列表 ----------------
+
+    RES_PRESETS = ((1920, 1080), (1280, 720), (960, 540), (640, 360))
+    FPS_PRESETS = (30, 25, 20, 15, 10)
+    BITRATE_PRESETS = (8000, 4000, 3000, 2000, 1500, 1000, 800)
+
+    def _render_capture_panel(self):
+        """通道列表：每路独立来源、文件与编码参数。"""
+        if not hasattr(self, "chan_list"):
+            return
+        if not self.capture_info:
+            self.capture_info = core.read_runtime("capture.json") or {}
+        for holder in (self.chan_list, self.chan_footer, self.audio_row):
+            for child in holder.winfo_children():
+                child.destroy()
+
+        cfg = core.load_json("onvif.json", {}) or {}
+        channels = core.source_channels()
+        has_camera = any(ch["type"] == "camera" for ch in channels)
+        if has_camera:
+            if not self.btn_devices.winfo_ismapped():
+                self.btn_devices.pack(side="right")
+        else:
+            self.btn_devices.pack_forget()
+
+        for index, ch in enumerate(channels):
+            self._render_channel_row(index, ch, cfg, len(channels))
+        self._render_channel_footer(len(channels), cfg)
+        self._render_audio_row(cfg, has_camera)
+
+    def _render_channel_row(self, index, ch, cfg, total):
+        row = tk.Frame(self.chan_list, bg=CARD)
+        row.pack(fill="x", pady=(S(4), S(0)))
+        tk.Label(row, text=str(index + 1), bg=CARD, fg=MUTED, width=2,
+                 font=(FONT, 8, "bold"), anchor="w").pack(side="left")
+        SelectBox(
+            row, ch["type"],
+            [("摄像头", "camera"), ("图片", "image"), ("视频", "video")],
+            width=5, font_size=8,
+            command=lambda v, i=index: self._apply_channel_type(i, v)
+        ).pack(side="left")
+
+        if ch["type"] == "camera":
+            SelectBox(
+                row, str(cfg.get("camera") or "auto"),
+                self._device_options("camera"), width=22, font_size=8,
+                command=lambda v, i=index: self._apply_channel_device(i, v)
+            ).pack(side="left", padx=(S(6), S(0)))
+        else:
+            name = os.path.basename(ch["path"]) or "内置默认画面"
+            tk.Label(row, text=self._short_name(name, 24), bg="#f7f8fa",
+                     fg=TEXT, font=(MONO, 8), anchor="w", padx=S(6),
+                     highlightthickness=1, highlightbackground=LINE).pack(
+                side="left", fill="x", expand=True, padx=(S(6), S(6)))
+            FlatButton(
+                row, "更换", kind="secondary", padx=8, pady=1, font_size=8,
+                command=lambda i=index, k=ch["type"]:
+                    self._pick_source_file(i, k)).pack(side="left")
+
+        if total > 1:
+            FlatButton(
+                row, "✕", kind="secondary", padx=7, pady=1, font_size=8,
+                command=lambda i=index: self._remove_channel(i)).pack(
+                side="right", padx=(S(4), S(0)))
+
+        meta = tk.Frame(self.chan_list, bg=CARD)
+        meta.pack(fill="x", padx=(S(26), S(0)), pady=(S(2), S(0)))
+        current_res = ""
+        if ch.get("width") and ch.get("height"):
+            current_res = f"{ch['width']}x{ch['height']}"
+        self._param_select(
+            meta, self._res_options(current_res), current_res,
+            lambda v, i=index: self._apply_channel_res(i, v))
+        self._param_select(
+            meta, self._num_options(self.FPS_PRESETS, ch.get("fps"), "fps"),
+            str(ch.get("fps") or ""),
+            lambda v, i=index: self._apply_channel(
+                i, {"fps": self._num(v)}, "通道参数已更新"))
+        self._param_select(
+            meta, self._num_options(self.BITRATE_PRESETS, ch.get("bitrate"), "k"),
+            str(ch.get("bitrate") or ""),
+            lambda v, i=index: self._apply_channel(
+                i, {"bitrate": self._num(v)}, "通道参数已更新"))
+        if ch["type"] == "video":
+            self._param_select(
+                meta, [("循环", "true"), ("单次", "false")],
+                "true" if ch.get("loop", True) else "false",
+                lambda v, i=index: self._apply_channel(
+                    i, {"loop": v == "true"}, "通道参数已更新"))
+            self._param_select(
+                meta, [("保留声音", "true"), ("静音", "false")],
+                "true" if ch.get("audio") else "false",
+                lambda v, i=index: self._apply_channel(
+                    i, {"audio": v == "true"}, "通道参数已更新"))
+
+    def _param_select(self, parent, options, value, command):
+        SelectBox(parent, str(value or ""), options, width=9, font_size=8,
+                  command=command).pack(side="left", padx=(S(0), S(8)))
+
+    @staticmethod
+    def _num(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def _res_options(self, current):
+        opts = [("跟随全局", "")]
+        for w, h in self.RES_PRESETS:
+            opts.append((f"{w}×{h}", f"{w}x{h}"))
+        if current and current not in [v for _, v in opts]:
+            w, _, h = current.partition("x")
+            opts.insert(1, (f"{w}×{h}", current))
+        return opts
+
+    def _num_options(self, presets, current, suffix):
+        opts = [("跟随全局", "")]
+        for n in presets:
+            opts.append((f"{n}{suffix}", str(n)))
+        if current and str(current) not in [v for _, v in opts]:
+            opts.insert(1, (f"{current}{suffix}", str(current)))
+        return opts
+
+    def _render_channel_footer(self, count, cfg):
+        box = self.chan_footer
+        add = FlatButton(
+            box, "＋ 添加通道", kind="secondary", padx=10, pady=2, font_size=8,
+            command=self._add_channel)
+        add.pack(side="left")
+        if count >= core.MAX_CHANNELS:
+            add.config(state="disabled")
+
+        SelectBox(
+            box, str(cfg.get("encoder") or "auto").lower(),
+            core.ENCODER_CHOICES, width=6, font_size=8,
+            command=self._apply_encoder).pack(side="right", padx=(S(4), S(0)))
+        tk.Label(box, text="编码器", bg=CARD, fg=MUTED,
+                 font=(FONT, 8)).pack(side="right")
+
+    def _render_audio_row(self, cfg, has_camera):
+        if not has_camera:
+            return
+        row = self.audio_row
+        tk.Label(row, text="麦克风", bg=CARD, fg=MUTED,
+                 font=(FONT, 8)).pack(side="left")
+        SelectBox(
+            row, str(cfg.get("microphone") or "auto"),
+            self._device_options("microphone"), width=18, font_size=8,
+            command=lambda v: self._apply_capture("microphone", v)
+        ).pack(side="left", padx=(S(4), S(12)))
+        tk.Label(row, text="音频", bg=CARD, fg=MUTED,
+                 font=(FONT, 8)).pack(side="left")
+        SelectBox(
+            row, "true" if (cfg.get("audio") or {}).get("enabled", True)
+            else "false", [("开", "true"), ("关", "false")], width=4,
+            font_size=8, command=self._apply_audio).pack(
+            side="left", padx=(S(4), S(0)))
+
+    def _apply_channel(self, index, patch, message):
+        cfg = core.load_json("onvif.json", {}) or {}
+        channels = [dict(c) for c in core.source_channels()]
+        if not 0 <= index < len(channels):
+            return
+        current = channels[index]
+        # 0 表示「跟随全局」：把该字段从通道里删掉，而不是写 0
+        drop = [key for key, value in patch.items()
+                if value == 0 and key in ("width", "height", "fps", "bitrate")]
+        apply = {key: value for key, value in patch.items()
+                 if key not in drop}
+        changed = {key: value for key, value in apply.items()
+                   if str(current.get(key, "")) != str(value)}
+        need_drop = [key for key in drop if key in current]
+        if not changed and not need_drop:
+            return
+        for key in need_drop:
+            current.pop(key, None)
+        current.update(changed)
+        cfg["source"] = {"channels": channels}
+        if not self._save_capture_config(cfg, message):
+            return
+        self._render_capture_panel()
+        self._restart_capture()
+
+    def _apply_channel_type(self, index, kind):
+        channels = core.source_channels()
+        if 0 <= index < len(channels) and channels[index]["type"] == kind:
+            return
+        label = {"camera": "摄像头", "image": "图片", "video": "视频"}[kind]
+        patch = {"type": kind}
+        if kind != "camera":
+            patch["path"] = ""
+        self._apply_channel(index, patch, f"通道 {index + 1} 切换为{label}")
+
+    def _apply_channel_device(self, index, value):
+        cfg = core.load_json("onvif.json", {}) or {}
+        if str(cfg.get("camera") or "") == str(value):
+            return
+        cfg["camera"] = value
+        if not self._save_capture_config(cfg, "摄像头已切换"):
+            return
+        self._restart_capture()
+
+    def _apply_channel_res(self, index, value):
+        if value:
+            width, _, height = value.partition("x")
+            patch = {"width": self._num(width), "height": self._num(height)}
+        else:
+            patch = {"width": 0, "height": 0}
+        self._apply_channel(index, patch, "分辨率已更新")
+
+    def _apply_encoder(self, value):
+        cfg = core.load_json("onvif.json", {}) or {}
+        if str(cfg.get("encoder") or "auto") == value:
+            return
+        cfg["encoder"] = value
+        if not self._save_capture_config(cfg, "编码器已切换"):
+            return
+        self._restart_capture()
+
+    def _add_channel(self):
+        """新增通道继承通道 1 的通道级参数，摄像头被占用时默认图片。"""
+        cfg = core.load_json("onvif.json", {}) or {}
+        channels = [dict(c) for c in core.source_channels()]
+        if len(channels) >= core.MAX_CHANNELS:
+            return
+        base = dict(channels[0])
+        base["type"] = "image"
+        base["path"] = ""
+        base["audio"] = False
+        channels.append(base)
+        cfg["source"] = {"channels": channels}
+        if not self._save_capture_config(cfg, f"已添加通道 {len(channels)}"):
+            return
+        self._render_capture_panel()
+        self._restart_capture()
+
+    def _remove_channel(self, index):
+        cfg = core.load_json("onvif.json", {}) or {}
+        channels = [dict(c) for c in core.source_channels()]
+        if len(channels) <= 1 or not 0 <= index < len(channels):
+            return
+        channels.pop(index)
+        cfg["source"] = {"channels": channels}
+        if not self._save_capture_config(cfg, "通道已删除"):
+            return
+        self._render_capture_panel()
+        self._restart_capture()
+
+    def _pick_source_file(self, index, kind):
+        if kind == "image":
+            types = [("图片", "*.jpg;*.jpeg;*.png;*.bmp"),
+                     ("所有文件", "*.*")]
+            title = "选择模拟画面图片"
+        else:
+            types = [("视频", "*.mp4;*.mkv;*.mov;*.avi;*.ts;*.m4v"),
+                     ("所有文件", "*.*")]
+            title = "选择模拟画面视频"
+        path = filedialog.askopenfilename(
+            parent=self.root, filetypes=types, title=title)
+        if not path:
+            return
+        self._apply_channel(index, {"type": kind,
+                                    "path": os.path.normpath(path)},
+                            "模拟源文件已更新")
+
+    def _apply_capture(self, key, value):
+        cfg = core.load_json("onvif.json", {}) or {}
+        if str(cfg.get(key) or "") == str(value):
+            return
+        cfg[key] = value
+        if not self._save_capture_config(cfg, "设备已切换"):
+            return
+        self._restart_capture()
+
+    def _apply_audio(self, value):
+        cfg = core.load_json("onvif.json", {}) or {}
+        audio = dict(cfg.get("audio") or {})
+        enabled = value == "true"
+        if bool(audio.get("enabled", True)) == enabled:
+            return
+        audio["enabled"] = enabled
+        cfg["audio"] = audio
+        if not self._save_capture_config(
+                cfg, "音频已" + ("开启" if enabled else "关闭")):
+            return
+        self._restart_capture()
+
+    def _save_capture_config(self, cfg, message):
+        try:
+            core.save_json("onvif.json", cfg)
+        except OSError as exc:
+            self.cfg_hint.config(text=f"保存失败：{exc}", fg=BAD)
+            self._render_capture_panel()
+            return False
+        core.invalidate_status()
+        self._cfg_cache_at = 0.0
+        self.cfg_hint.config(text=f"{message}，正在重启采集…", fg=MUTED)
+        return True
+
+    def _restart_capture(self):
+        status = self.status or core.status()
+        services = status.get("services") or {}
+        names = [n for n in ("rtsp", "onvif")
+                 if (services.get(n) or {}).get("running")]
+        # 只跑 GB 时采集由 GB 自动带起，这里直接重启 RTSP 让新源生效
+        if not names and (services.get("gb28181") or {}).get("running"):
+            names = ["rtsp"]
+        self.device_info.config(text="正在应用新的采集设置…", fg=MUTED)
+
+        if not names:
+            self._capture_applied([], core.read_runtime("capture.json") or {})
+            return
+
+        def work():
+            errors = []
+            for name in names:
+                try:
+                    core.restart_service(name)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{name}: {exc}")
+            time.sleep(0.8)
+            core.invalidate_status()
+            cap = core.read_runtime("capture.json") or {}
+            self.root.after(0, lambda: self._capture_applied(errors, cap))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _capture_applied(self, errors, cap):
+        self.capture_info = cap or {}
+        self._render_capture_panel()
+        self._update_device_info()
+        try:
+            self.status = core.status(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+        if errors:
+            self.cfg_hint.config(
+                text="配置已保存，但重启失败：" + "；".join(errors), fg=BAD)
+        else:
+            self.cfg_hint.config(text="采集设置已生效。", fg=OK)
+
+    def _update_device_info(self):
+        if not hasattr(self, "device_info"):
+            return
+        cap = self.capture_info or {}
+        channels = cap.get("channels")
+        if not isinstance(channels, list) or not channels:
+            self.device_info.config(text="尚未启动采集")
+            return
+
+        cam = [c for c in channels if c.get("type") == "camera"]
+        img = sum(1 for c in channels if c.get("type") == "image")
+        vid = sum(1 for c in channels if c.get("type") == "video")
+        parts = [f"{len(channels)} 路"]
+        if cam:
+            name = cam[0].get("camera") or ""
+            parts.append(f"摄像头 {self._short_name(name, 20)}" if name
+                         else "摄像头")
+        if img:
+            parts.append(f"图片 {img}")
+        if vid:
+            parts.append(f"视频 {vid}")
+        first = channels[0]
+        if first.get("width"):
+            parts.append(f"{first.get('width')}×{first.get('height')}"
+                         f"@{first.get('fps', '')}")
+        if first.get("encoder"):
+            parts.append(self._encoder_label(first["encoder"]))
+        self.device_info.config(text="　·　".join(parts))
+
+    @staticmethod
+    def _encoder_label(name):
+        return {
+            "h264_amf": "AMD", "hevc_amf": "AMD",
+            "h264_nvenc": "NVIDIA", "hevc_nvenc": "NVIDIA",
+            "h264_qsv": "Intel", "hevc_qsv": "Intel",
+            "h264_mf": "系统", "hevc_mf": "系统",
+        }.get(name, "CPU")
+
+    @staticmethod
+    def _fmt_geo(lat, lon):
+        try:
+            return f"纬度 {float(lat):.6f}, 经度 {float(lon):.6f}"
+        except (TypeError, ValueError):
+            return "纬度 0.000000, 经度 0.000000"
+
+    def _pick_location(self, var):
+        nums = re.findall(r"-?\d+(?:\.\d+)?", var.get())
+        lat, lon = 39.916527, 116.397128
+        if len(nums) >= 2:
+            try:
+                lat, lon = float(nums[0]), float(nums[1])
+            except ValueError:
+                pass
+        LocationPicker(
+            self.root, lat, lon,
+            lambda la, lo: var.set(self._fmt_geo(la, lo)))
+
+    def _pick_record_dir(self, var):
+        current = var.get().strip()
+        initial = current if os.path.isdir(current) else core.record_dir()
+        path = filedialog.askdirectory(
+            parent=self.root, initialdir=initial,
+            title="选择录像存储目录")
+        if path:
+            var.set(os.path.normpath(path))
+
+    @staticmethod
+    def _ensure_option(options, value):
+        """当前值不在预设档位里时补一项，避免下拉显示和实际值不一致。"""
+        text = str(value if value is not None else "")
+        if any(str(v) == text for _, v in options):
+            return list(options)
+        return list(options) + [(f"{text}（当前）", text)]
+
+    def _network_options(self):
+        items = [("自动（默认路由）", "auto")]
+        for item in getattr(self, "network_ips", []):
+            label = (f"{item['name']} · {item['ip']}"
+                     if item.get("name") else item["ip"])
+            items.append((label, item["ip"]))
+        return items
+
+    def _field_visible(self, path):
+        dep = self.cfg_depends.get(path)
+        if not dep:
+            return True
+        other, values = dep
+        item = (self.forms.get(self.current_cfg) or {}).get(other)
+        if not item:
+            return True
+        return str(item[0].get()) in values
+
+    def _reflow_form(self):
+        """按分组和显示条件重新排布字段（隐藏项不占位置）。"""
+        if not getattr(self, "cfg_group_rows", None):
+            return
+        row = 0
+        for gi, paths in enumerate(self.cfg_group_paths):
+            cap = self.cfg_group_rows[gi]
+            visible = [p for p in paths if self._field_visible(p)]
+            if not visible:
+                cap.grid_remove()
+                for path in paths:
+                    self.cfg_rows[path].grid_remove()
+                continue
+            cap.grid(row=row, column=0, columnspan=2, sticky="ew",
+                     pady=(S(10) if row else S(0), S(2)))
+            row += 1
+            r = row
+            col = 0
+            for path in visible:
+                if path in ("device.position", "dir"):
+                    # 地图坐标、存储目录一行放得下完整文本和按钮
+                    if col:
+                        r += 1
+                        col = 0
+                    self.cfg_rows[path].grid(
+                        row=r, column=0, columnspan=2, sticky="ew",
+                        padx=0, pady=S(2))
+                    r += 1
+                    continue
+                self.cfg_rows[path].grid(
+                    row=r, column=col, sticky="ew",
+                    padx=(S(0), S(8)) if col == 0 else (S(8), S(0)),
+                    pady=S(2))
+                col += 1
+                if col == 2:
+                    col = 0
+                    r += 1
+            if col:
+                r += 1
+            for path in paths:
+                if path not in visible:
+                    self.cfg_rows[path].grid_remove()
+            row = r
+        panel = getattr(self, "alarm_panel", None)
+        if panel is not None and panel.winfo_exists():
+            panel.grid(row=row, column=0, columnspan=2, sticky="ew",
+                       pady=(S(14), S(0)))
+        channel_panel = getattr(self, "channel_panel", None)
+        if channel_panel is not None and channel_panel.winfo_exists():
+            channel_panel.grid(row=row, column=0, columnspan=2, sticky="ew",
+                               pady=(S(14), S(0)))
+        self.config_holder.update_idletasks()
+        self._on_cfg_frame()
+
+    def _render_form(self, which, data, video=None, audio=None,
+                     capture=None, ips=None):
         if which != getattr(self, "current_cfg", None):
             return
+        self._sync_capture_card(which)
         self.form_data[which] = data
-        fields = GB_FIELDS if which == "gb28181" else ONVIF_FIELDS
+        self.device_lists = {"video": video or [], "audio": audio or []}
+        self.capture_info = capture or core.read_runtime("capture.json") or {}
+        self.network_ips = ips or []
+        self._render_capture_panel()
+        self._update_device_info()
+
+        groups = {"gb28181": GB_GROUPS, "onvif": ONVIF_GROUPS,
+                  "recording": RECORDING_GROUPS,
+                  "network": NETWORK_GROUPS,
+                  "alarm": ALARM_GROUPS}[which]
         holder = self.config_holder
-        for col in (0, 1):
-            holder.grid_columnconfigure(col, weight=1, uniform="cfg")
         vars_ = {}
-        for idx, spec in enumerate(fields):
-            label, path, kind = spec[0], spec[1], spec[2]
-            col = idx % 2
-            row = tk.Frame(holder, bg=BG)
-            row.grid(row=idx // 2, column=col, sticky="ew",
-                     padx=(S(0), S(8)) if col == 0 else (S(8), S(0)),
-                     pady=S(2))
-            tk.Label(row, text=label, bg=BG, fg=MUTED, width=10, anchor="w",
-                     font=(FONT, 9)).pack(side="left")
-            val = get_path(data, path)
+        self.cfg_rows = {}
+        self.cfg_depends = {}
+        self.cfg_group_rows = []
+        self.cfg_group_paths = []
+        for title, fields in groups:
+            cap = tk.Frame(holder, bg=BG)
+            tk.Label(cap, text=title, bg=BG, fg=MUTED,
+                     font=(FONT, 8, "bold")).pack(side="left")
+            paths = []
+            for spec in fields:
+                label, path, kind = spec[0], spec[1], spec[2]
+                options = spec[3] if len(spec) > 3 else None
+                depends = spec[4] if len(spec) > 4 else None
+                row = tk.Frame(holder, bg=BG)
+                tk.Label(row, text=label, bg=BG, fg=MUTED, width=10,
+                         anchor="w", font=(FONT, 9)).pack(side="left")
+                val = get_path(data, path)
 
-            if kind == "bool":
-                val = "true" if bool(val) else "false"
-                widget = SelectBox(
-                    row, val, [("开启", "true"), ("关闭", "false")])
-                widget.pack(side="left", fill="x", expand=True)
-            elif kind == "choice":
-                widget = SelectBox(
-                    row, val, self._choice_options(path, spec[3]))
-                widget.pack(side="left", fill="x", expand=True)
-            else:
-                widget = tk.StringVar(value=str(val))
-                entry = tk.Entry(row, textvariable=widget, relief="flat", bd=0,
-                                 bg="#ffffff", fg=TEXT, font=(MONO, 9),
-                                 highlightthickness=1,
-                                 highlightbackground="#d9dde2",
-                                 highlightcolor=ACCENT, insertbackground=TEXT)
-                entry.pack(side="left", fill="x", expand=True, ipady=S(3))
+                if kind == "bool":
+                    val = "true" if bool(val) else "false"
+                    widget = SelectBox(
+                        row, val, [("开启", "true"), ("关闭", "false")],
+                        command=lambda _v: self._reflow_form())
+                    widget.pack(side="left", fill="x", expand=True)
+                elif kind == "choice":
+                    if isinstance(val, bool):
+                        val = "true" if val else "false"
+                    else:
+                        val = str(val)
+                    if path == "ip" and not val:
+                        val = "auto"
+                    elif path == "bitrate_kbps" and not val:
+                        val = "0"
+                    elif path == "min_free_gb" and not val:
+                        val = "2"
+                    elif path == "channels" and not val:
+                        val = "0"
+                    elif path == "loop_interval" and not val:
+                        val = "30"
+                    elif path == "sip_transport" and not val:
+                        val = "udp"
+                    elif path == "device_mode" and not val:
+                        val = "nvr"
+                    opts = (self._network_options() if path == "ip"
+                            else options or [])
+                    widget = SelectBox(
+                        row, val, self._ensure_option(opts, val),
+                        command=lambda _v: self._reflow_form())
+                    widget.pack(side="left", fill="x", expand=True)
+                elif kind == "dir":
+                    widget = tk.StringVar(
+                        value=str(val or core.record_dir()))
+                    entry = tk.Entry(
+                        row, textvariable=widget, state="readonly",
+                        readonlybackground="#ffffff", relief="flat", bd=0,
+                        fg=TEXT, font=(MONO, 9), highlightthickness=1,
+                        highlightbackground="#d9dde2")
+                    entry.pack(side="left", fill="x", expand=True,
+                               ipady=S(3))
+                    FlatButton(
+                        row, "选择目录", kind="secondary", padx=10, pady=2,
+                        command=lambda v=widget: self._pick_record_dir(v)
+                    ).pack(side="left", padx=(S(6), S(0)))
+                elif kind == "geo":
+                    lat = get_path(data, "device.latitude")
+                    lon = get_path(data, "device.longitude")
+                    widget = tk.StringVar(value=self._fmt_geo(lat, lon))
+                    entry = tk.Entry(
+                        row, textvariable=widget, state="readonly",
+                        readonlybackground="#ffffff", relief="flat", bd=0,
+                        fg=TEXT, font=(MONO, 9), highlightthickness=1,
+                        highlightbackground="#d9dde2")
+                    entry.pack(side="left", fill="x", expand=True,
+                               ipady=S(3))
+                    FlatButton(
+                        row, "地图选择", kind="secondary", padx=10, pady=2,
+                        command=lambda v=widget: self._pick_location(v)
+                    ).pack(side="left", padx=(S(6), S(0)))
+                else:
+                    widget = tk.StringVar(value=str(val))
+                    entry = tk.Entry(
+                        row, textvariable=widget, relief="flat", bd=0,
+                        bg="#ffffff", fg=TEXT, font=(MONO, 9),
+                        highlightthickness=1,
+                        highlightbackground="#d9dde2",
+                        highlightcolor=ACCENT, insertbackground=TEXT)
+                    entry.pack(side="left", fill="x", expand=True, ipady=S(3))
 
-            vars_[path] = (widget, kind)
+                vars_[path] = (widget, kind)
+                self.cfg_rows[path] = row
+                self.cfg_depends[path] = depends
+                paths.append(path)
+            self.cfg_group_rows.append(cap)
+            self.cfg_group_paths.append(paths)
+
         self.forms[which] = vars_
+        if which == "alarm":
+            self._render_alarm_panel(holder, data)
+        if which == "gb28181":
+            self._render_channel_table(holder, data)
+        self._reflow_form()
+        self.config_canvas.yview_moveto(0)
         self.cfg_hint.config(text=f"已加载 {which}.json")
 
+    # ---------------- GB 目录通道 ----------------
+
+    def _gb_channel_ids(self, data, count):
+        """按基础通道 ID 生成目录通道号，与 device.py 规则一致。"""
+        base = str(get_path(data, "channel.id") or "")
+        if count <= 1 or len(base) < 4:
+            return [base] * max(1, count)
+        prefix, tail = base[:-4], base[-4:]
+        try:
+            start = int(tail)
+        except ValueError:
+            start = 1
+        return [f"{prefix}{start + i:04d}" for i in range(count)]
+
+    def _render_channel_table(self, holder, data):
+        """GB28181 目录：每通道的 ID、名称、厂商、型号、安装地址。"""
+        count = max(1, len(core.source_channels()))
+        items = (data.get("channel") or {}).get("items") or []
+        ids = self._gb_channel_ids(data, count)
+        self.channel_ids_cache = ids
+        self.channel_vars = []
+
+        panel = tk.Frame(holder, bg=BG)
+        self.channel_panel = panel
+        ipc = str(data.get("device_mode") or "nvr").lower() == "ipc"
+        tk.Label(panel, text="独立设备" if ipc else "目录通道", bg=BG, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w", pady=(S(0), S(2)))
+        tk.Label(panel,
+                 text=("每个通道注册为一台独立设备，设备 ID 等于通道 ID"
+                       if ipc else "跟随采集路数，新增通道自动继承通道 1"),
+                 bg=BG, fg=MUTED, font=(FONT, 8)).pack(anchor="w")
+
+        default_maker = str(get_path(data, "device.manufacturer") or "")
+        default_model = str(get_path(data, "device.model") or "")
+        default_name = str(get_path(data, "channel.name") or "")
+        try:
+            default_lat = float(get_path(data, "device.latitude"))
+            default_lon = float(get_path(data, "device.longitude"))
+        except (TypeError, ValueError):
+            default_lat, default_lon = 0.0, 0.0
+
+        for index, cid in enumerate(ids):
+            over = {}
+            if index < len(items) and isinstance(items[index], dict):
+                over = items[index]
+            block = tk.Frame(panel, bg=BG)
+            block.pack(fill="x", pady=(S(6), S(0)))
+            head = tk.Frame(block, bg=BG)
+            head.pack(fill="x")
+            tk.Label(head, text=str(index + 1), bg=BG, fg=MUTED, width=2,
+                     font=(FONT, 8, "bold"), anchor="w").pack(side="left")
+            tk.Label(head, text=cid, bg=BG, fg=TEXT,
+                     font=(MONO, 8)).pack(side="left")
+
+            fields = tk.Frame(block, bg=BG)
+            fields.pack(fill="x", padx=(S(24), S(0)), pady=(S(2), S(0)))
+            fields.columnconfigure(1, weight=1)
+            fields.columnconfigure(3, weight=1)
+            values = {
+                "name": over.get("name")
+                or (default_name if count == 1
+                    else f"{default_name} {index + 1}"),
+                "manufacturer": over.get("manufacturer") or default_maker,
+                "model": over.get("model") or default_model,
+                "address": over.get("address") or "",
+            }
+            entry_vars = {}
+            for pos, (key, label) in enumerate((
+                    ("name", "名称"), ("manufacturer", "厂商"),
+                    ("model", "型号"), ("address", "地址"))):
+                row, col = divmod(pos, 2)
+                tk.Label(fields, text=label, bg=BG, fg=MUTED, width=4,
+                         font=(FONT, 8), anchor="w").grid(
+                    row=row, column=col * 2, sticky="w", pady=S(1))
+                var = tk.StringVar(value=str(values[key]))
+                tk.Entry(fields, textvariable=var, relief="flat", bd=0,
+                         bg="#ffffff", fg=TEXT, font=(FONT, 9),
+                         highlightthickness=1,
+                         highlightbackground="#d9dde2").grid(
+                    row=row, column=col * 2 + 1, sticky="we",
+                    padx=(S(2), S(10)), ipady=S(2))
+                entry_vars[key] = var
+            try:
+                geo_lat = float(over.get("latitude", default_lat))
+                geo_lon = float(over.get("longitude", default_lon))
+            except (TypeError, ValueError):
+                geo_lat, geo_lon = default_lat, default_lon
+            entry_vars.update(lat=geo_lat, lon=geo_lon,
+                              geo=tk.StringVar(
+                                  value=self._fmt_geo(geo_lat, geo_lon)))
+
+            geo_row = tk.Frame(fields, bg=BG)
+            geo_row.grid(row=2, column=0, columnspan=4, sticky="we",
+                         pady=S(1))
+            tk.Label(geo_row, text="位置", bg=BG, fg=MUTED, width=4,
+                     font=(FONT, 8), anchor="w").pack(side="left")
+            tk.Entry(geo_row, textvariable=entry_vars["geo"],
+                     state="readonly", readonlybackground="#ffffff",
+                     relief="flat", bd=0, fg=TEXT, font=(MONO, 8),
+                     highlightthickness=1,
+                     highlightbackground="#d9dde2").pack(
+                side="left", fill="x", expand=True, ipady=S(2))
+
+            def pick_geo(ev=entry_vars, lat=geo_lat, lon=geo_lon):
+                def apply(la, lo):
+                    ev["lat"], ev["lon"] = la, lo
+                    ev["geo"].set(self._fmt_geo(la, lo))
+                LocationPicker(self.root, lat, lon, apply)
+
+            FlatButton(geo_row, "地图选择", kind="secondary", padx=10, pady=2,
+                       font_size=8, command=pick_geo).pack(
+                side="left", padx=(S(6), S(0)))
+            self.channel_vars.append(entry_vars)
+
+    def _render_alarm_panel(self, holder, data):
+        """报警触发面板：手动、循环、布防状态。配置项仍走上面的表单。"""
+        panel = tk.Frame(holder, bg=BG)
+        self.alarm_panel = panel
+        self.alarm_armed = True
+        self.alarm_loop_on = False
+
+        head = tk.Frame(panel, bg=BG)
+        head.pack(fill="x")
+        tk.Label(head, text="报警触发", bg=BG, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(side="left")
+        self.alarm_state_label = tk.Label(
+            head, text="读取中…", bg=BG, fg=MUTED, font=(FONT, 9, "bold"))
+        self.alarm_state_label.pack(side="left", padx=(S(10), S(8)))
+        self.btn_alarm_arm = FlatButton(
+            head, "撤防", kind="secondary", padx=10, pady=2, font_size=8,
+            command=self.on_toggle_arm)
+        self.btn_alarm_arm.pack(side="left")
+
+        row = tk.Frame(panel, bg=BG)
+        row.pack(fill="x", pady=(S(8), S(0)))
+        self.alarm_type_box = SelectBox(row, "motion", ALARM_TYPE_OPTIONS,
+                                        font_size=8)
+        self.alarm_type_box.pack(side="left")
+        self.alarm_priority_box = SelectBox(
+            row, "1", ALARM_PRIORITY_OPTIONS, font_size=8, width=4)
+        self.alarm_priority_box.pack(side="left", padx=(S(8), S(0)))
+        self.alarm_desc = tk.StringVar()
+        entry = tk.Entry(
+            row, textvariable=self.alarm_desc, relief="flat", bd=0,
+            bg="#ffffff", fg=TEXT, font=(MONO, 9), highlightthickness=1,
+            highlightbackground="#d9dde2", highlightcolor=ACCENT,
+            insertbackground=TEXT)
+        entry.pack(side="left", fill="x", expand=True, ipady=S(3),
+                   padx=(S(8), S(0)))
+        FlatButton(row, "发送一条", kind="secondary", padx=10, pady=2,
+                   font_size=8, command=self.on_send_alarm).pack(
+            side="left", padx=(S(8), S(0)))
+
+        loop_row = tk.Frame(panel, bg=BG)
+        loop_row.pack(fill="x", pady=(S(6), S(0)))
+        self.btn_alarm_loop = FlatButton(
+            loop_row, "开始循环", kind="secondary", padx=10, pady=2,
+            font_size=8, command=self.on_toggle_alarm_loop)
+        self.btn_alarm_loop.pack(side="left")
+        self.alarm_last = tk.Label(
+            loop_row, text="还没有发送记录", bg=BG, fg=MUTED,
+            font=(MONO, 8), anchor="w")
+        self.alarm_last.pack(side="left", padx=(S(10), S(0)))
+        self.root.after(200, self._refresh_alarm_state)
+
+    def _alarm_interval(self):
+        box = (self.forms.get("alarm") or {}).get("loop_interval")
+        if not box:
+            return 30
+        try:
+            return max(5, int(box[0].get()))
+        except (TypeError, ValueError):
+            return 30
+
+    def _alarm_request(self, payload):
+        try:
+            return core.gb_control(payload)
+        except Exception as exc:  # noqa: BLE001
+            self.cfg_hint.config(text=f"GB28181 未运行或控制口不可用：{exc}",
+                                 fg=BAD)
+            return None
+
+    def on_send_alarm(self):
+        resp = self._alarm_request({
+            "cmd": "alarm",
+            "type": self.alarm_type_box.get(),
+            "priority": int(self.alarm_priority_box.get()),
+            "description": self.alarm_desc.get().strip(),
+        })
+        if not resp:
+            return
+        ok = bool(resp.get("ok"))
+        text = resp.get("result") or resp.get("error") or ""
+        self.cfg_hint.config(text=text, fg=OK if ok else BAD)
+        self._refresh_alarm_state()
+
+    def on_toggle_arm(self):
+        resp = self._alarm_request({
+            "cmd": "alarm_config",
+            "armed": not getattr(self, "alarm_armed", True),
+        })
+        if not resp:
+            return
+        armed = bool((resp.get("alarm") or {}).get("armed", True))
+        self.cfg_hint.config(text="已布防" if armed else "已撤防",
+                             fg=OK if armed else MUTED)
+        self._refresh_alarm_state()
+
+    def on_toggle_alarm_loop(self):
+        running = not getattr(self, "alarm_loop_on", False)
+        resp = self._alarm_request({
+            "cmd": "alarm_loop",
+            "enabled": running,
+            "type": self.alarm_type_box.get(),
+            "priority": int(self.alarm_priority_box.get()),
+            "interval": self._alarm_interval(),
+        })
+        if not resp:
+            return
+        self.cfg_hint.config(
+            text=f"循环上报已{'开始' if running else '停止'}", fg=OK)
+        self._refresh_alarm_state()
+
+    def _refresh_alarm_state(self):
+        label = getattr(self, "alarm_state_label", None)
+        if label is None:
+            return
+        try:
+            if not label.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        st = core.alarm_state() or {}
+        armed = bool(st.get("armed", True))
+        loop = st.get("loop") or {}
+        loop_on = bool(loop.get("enabled"))
+        self.alarm_armed = armed
+        self.alarm_loop_on = loop_on
+        label.config(text="布防中" if armed else "已撤防",
+                     fg=OK if armed else BAD)
+        self.btn_alarm_arm.config(text="撤防" if armed else "布防")
+        self.btn_alarm_loop.config(
+            text="停止循环" if loop_on else "开始循环")
+        self.btn_alarm_loop.set_kind(
+            "danger" if loop_on else "secondary")
+        last = st.get("last") or {}
+        channels = st.get("channels") or []
+        if last:
+            stamp = str(last.get("time", "")).replace("T", " ")
+            self.alarm_last.config(
+                text=f"最近 {stamp}  {last.get('name', '')}  "
+                     f"{last.get('device_id', '')}  ·  "
+                     f"共 {st.get('sent', 0)} 条 / {len(channels)} 通道")
+        else:
+            self.alarm_last.config(
+                text=f"还没有发送记录  ·  {len(channels)} 通道")
+
     def _affected_services(self, which, old, new):
-        """判断保存后哪些服务需要重启。"""
-        if (old or {}) == (new or {}):
-            return []
+        """判断保存后哪些服务需要重启（只比较表单里的字段）。"""
+        if which == "network":
+            return ["onvif", "gb28181"]
+        changed = []
+        for path in (self.forms.get(which) or {}):
+            if path == "device.position":
+                old_pos = (get_path(old or {}, "device.latitude"),
+                           get_path(old or {}, "device.longitude"))
+                new_pos = (get_path(new or {}, "device.latitude"),
+                           get_path(new or {}, "device.longitude"))
+                if old_pos != new_pos:
+                    changed.append(path)
+            elif get_path(old or {}, path) != get_path(new or {}, path):
+                changed.append(path)
         if which == "gb28181":
+            old_items = ((old or {}).get("channel") or {}).get("items")
+            new_items = ((new or {}).get("channel") or {}).get("items")
+            if not changed and old_items == new_items:
+                return []
             return ["gb28181"]
+        if not changed:
+            return []
         services = ["onvif"]
-        if any((old or {}).get(key) != (new or {}).get(key)
-               for key in RTSP_KEYS):
+        if any(path.split(".")[0] in RTSP_KEYS for path in changed):
             services.append("rtsp")
         # RTSP 账号同时被国标拉流使用，变了要一起重启
-        if (old or {}).get("rtsp_auth") != (new or {}).get("rtsp_auth"):
+        if any(path.startswith("rtsp_auth.") for path in changed):
             services.append("gb28181")
         return services
 
     def _after_save(self, which, old, new):
         self.btn_save.stop_loading()
+        if which == "network":
+            core.IP = core.detect_ip()
+            core.invalidate_status()
+        if which == "recording":
+            self._apply_recording_config()
+            return
+        if which == "alarm":
+            resp = self._alarm_request({
+                "cmd": "alarm_config",
+                "enabled": bool(new.get("enabled", True)),
+                "profile": new.get("profile", "generic_ipc"),
+                "channels": int(new.get("channels") or 0),
+                "loop_interval": int(new.get("loop_interval") or 30),
+            })
+            if resp:
+                self.cfg_hint.config(
+                    text="报警配置已生效，目录变化需平台重新查询 Catalog。",
+                    fg=OK)
+                self._refresh_alarm_state()
+            return
         services = self._affected_services(which, old, new)
         if not services:
             self.cfg_hint.config(text="已保存，配置没有变化。", fg=OK)
@@ -1973,7 +4149,9 @@ class App:
         if not which or which not in self.forms:
             return
         old = self.form_data.get(which) or {}
-        data = json.loads(json.dumps(old))
+        # 以磁盘最新内容为底，避免覆盖采集卡片刚写入的 camera/microphone/audio
+        disk = core.load_json(f"{which}.json", {}) or {}
+        data = json.loads(json.dumps(disk))
         for path, (var, kind) in self.forms[which].items():
             raw = var.get().strip()
             if kind == "int":
@@ -1984,9 +4162,66 @@ class App:
                     return
             elif kind == "bool":
                 value = raw == "true"
+            elif kind == "geo":
+                nums = re.findall(r"-?\d+(?:\.\d+)?", raw)
+                if len(nums) < 2:
+                    self.cfg_hint.config(text="位置格式不正确，请用地图重新选择")
+                    return
+                try:
+                    lat, lon = float(nums[0]), float(nums[1])
+                except ValueError:
+                    self.cfg_hint.config(text="位置格式不正确，请用地图重新选择")
+                    return
+                if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                    self.cfg_hint.config(text="经纬度超出范围")
+                    return
+                set_path(data, "device.latitude", lat)
+                set_path(data, "device.longitude", lon)
+                continue
             else:
                 value = raw
             set_path(data, path, value)
+
+        # 国标配置里位置能力用 1/0，保持配置文件原样
+        if which == "gb28181":
+            device = data.get("device")
+            if isinstance(device, dict) and isinstance(
+                    device.get("position_capability"), bool):
+                device["position_capability"] = (
+                    1 if device["position_capability"] else 0)
+
+        if which == "gb28181" and getattr(self, "channel_vars", None):
+            ids = getattr(self, "channel_ids_cache", [])
+            channel = data.setdefault("channel", {})
+            channel["items"] = [
+                {
+                    "id": cid,
+                    "name": var["name"].get().strip(),
+                    "manufacturer": var["manufacturer"].get().strip(),
+                    "model": var["model"].get().strip(),
+                    "address": var["address"].get().strip(),
+                    "longitude": round(float(var["lon"]), 6),
+                    "latitude": round(float(var["lat"]), 6),
+                }
+                for cid, var in zip(ids, self.channel_vars)
+            ]
+
+        if which == "recording":
+            for key in ("segment_minutes", "max_gb", "retention_days",
+                        "bitrate_kbps", "min_free_gb"):
+                try:
+                    data[key] = int(float(data.get(key, 0) or 0))
+                except (TypeError, ValueError):
+                    data[key] = 0
+            data["overwrite"] = str(
+                data.get("overwrite", "true")).lower() != "false"
+
+        if which == "alarm":
+            for key in ("channels", "loop_interval"):
+                try:
+                    data[key] = int(float(data.get(key, 0) or 0))
+                except (TypeError, ValueError):
+                    data[key] = 0
 
         self.btn_save.set_loading("保存中")
         self.cfg_hint.config(text="保存中…", fg=MUTED)
@@ -2088,6 +4323,16 @@ class App:
         if self.page == "traffic":
             self._render_traffic()
         now = time.time()
+        if (self.page == "overview"
+                and now - getattr(self, "_rec_at", 0) > 3):
+            self._rec_at = now
+            threading.Thread(target=self._fetch_recording, daemon=True).start()
+        if now - getattr(self, "_rec_plan_at", 0) > 10:
+            self._rec_plan_at = now
+            threading.Thread(target=self._recording_plan, daemon=True).start()
+        if now - getattr(self, "_cap_at", 0) > 2:
+            self._cap_at = now
+            self._render_capture_state()
         if self.page == "logs" and self.auto_var.get() and now - self.log_last_fetch > 1.5:
             self.log_last_fetch = now
             threading.Thread(target=self._fetch_log, daemon=True).start()
@@ -2101,7 +4346,8 @@ class App:
             self.side_state.config(text="状态读取失败", fg=BAD)
             self.side_ip.config(text="")
             for key, row in self.svc_rows.items():
-                row["dot"].config(fg=BAD)
+                row["icon"].config(
+                    image=self.proto_icons.get((key, False), ""))
                 row["state"].config(text="未知", fg=MUTED)
                 row["detail"].config(text="")
                 row["btn"].config(state="disabled", text="—")
@@ -2109,20 +4355,37 @@ class App:
 
         ip = s.get("ip", "127.0.0.1")
         services = s.get("services", {})
-        running = sum(1 for k in self.svc_rows if (services.get(k) or {}).get("running"))
+        active_keys = [key for key in ("rtsp", "onvif", "gb28181")
+                       if (services.get(key) or {}).get("running")]
+        running = len(active_keys)
 
-        self.side_state.config(text=f"{running}/3 运行中" if running else "全部已停止",
+        if not active_keys:
+            state_text = "全部已停止"
+        elif running == 3:
+            state_text = "三协议运行中"
+        else:
+            state_text = " · ".join(
+                SERVICE_META[key][0] for key in active_keys) + " 运行中"
+        self.side_state.config(text=state_text,
                                fg=OK if running == 3 else MUTED)
         self.side_ip.config(text=ip)
-        self.root.title(f"CamSimGBS — {running}/3 运行中")
+        if running == 3 or not active_keys:
+            title_text = "CamSimGBS"
+        else:
+            title_text = ("CamSimGBS — "
+                          + " · ".join(SERVICE_META[key][0]
+                                       for key in active_keys))
+        self.root.title(title_text)
         if self.tray:
-            tip = f"CamSimGBS — {running}/3 运行中"
+            tip = f"CamSimGBS — {state_text}"
             if tip != self._last_tip:
                 self.tray.set_tip(tip)
                 self._last_tip = tip
         self.info_ip.config(text=ip)
         self.info_run.config(text=s.get("time", "-"))
         self.info_ver.config(text="本地直连")
+        if getattr(self, "current_cfg", None) == "alarm":
+            self._refresh_alarm_state()
 
         for key, row in self.svc_rows.items():
             svc = services.get(key) or {}
@@ -2132,17 +4395,37 @@ class App:
             elif key == "onvif":
                 detail = f"http://{ip}:8000/onvif/device_service"
             else:
-                detail = f"本地端口 {svc.get('local_port', 15090)}"
-                if on and svc.get("registered"):
-                    detail = f"已注册 → {svc.get('server', '')}"
+                local_ip = svc.get("local_ip") or ""
+                port = svc.get("local_port", 15090)
+                local = f"{local_ip}:{port}" if local_ip else f"本地端口 {port}"
+                if str(svc.get("transport") or "udp").lower() == "tcp":
+                    local = f"TCP {local}"
+                detail = local
+                total = int(svc.get("device_count") or 1)
+                if total > 1:
+                    ok_count = int(svc.get("registered_count") or 0)
+                    detail = f"{local} · {ok_count}/{total} 台设备"
+                elif on and svc.get("registered"):
+                    detail = f"{local} → {svc.get('server', '')}"
 
             if key == "gb28181":
-                text = "已停止" if not on else ("已注册" if svc.get("registered") else "未注册")
+                total = int(svc.get("device_count") or 1)
+                ok_count = int(svc.get("registered_count") or 0)
+                if not on:
+                    text = "已停止"
+                elif total > 1:
+                    text = f"已注册 {ok_count}/{total}"
+                else:
+                    text = "已注册" if svc.get("registered") else "未注册"
             else:
                 text = "运行中" if on else "已停止"
 
-            row["dot"].config(fg=OK if on else IDLE)
-            row["state"].config(text=text, fg=TEXT if on else MUTED)
+            row["icon"].config(image=self.proto_icons.get((key, on), ""))
+            if key == "gb28181" and on and not svc.get("registered"):
+                state_color = BAD
+            else:
+                state_color = OK if on else MUTED
+            row["state"].config(text=text, fg=state_color)
             row["detail"].config(text=detail)
             if key not in self.row_busy:
                 row["btn"].config(text="停止" if on else "启动",
@@ -2155,20 +4438,34 @@ class App:
                 self._onvif_cfg_cache = core.onvif_config()
             except Exception:  # noqa: BLE001
                 self._onvif_cfg_cache = {}
-        for key, (var, entry) in self.access_vars.items():
-            text = self._access_value(key, ip)
-            if var.get() != text:
-                var.set(text)
+        if (self.page == "access"
+                and ip != getattr(self, "_access_ip_cache", None)):
+            self._access_ip_cache = ip
+            self._render_access()
         gb = services.get("gb28181") or {}
+        total = int(gb.get("device_count") or 1)
+        channels = gb.get("channels") or []
         self.gb_items["server"].config(text=gb.get("server", "-"))
-        self.gb_items["device"].config(text=gb.get("device_id", "-"))
-        self.gb_items["channel"].config(text=gb.get("channel_id", "-"))
+        if total > 1:
+            ids = [c.get("device_id") or "" for c in channels]
+            self.gb_items["device"].config(text=f"{total} 台独立设备")
+            self.gb_items["channel"].config(
+                text="、".join(i[-4:] for i in ids))
+        else:
+            self.gb_items["device"].config(text=gb.get("device_id", "-"))
+            self.gb_items["channel"].config(text=gb.get("channel_id", "-"))
         self.gb_items["version"].config(
             text=f"GB/T 28181-{gb.get('version', '2016')}")
-        self.gb_summary.config(
-            text="已注册" if gb.get("registered") else ("运行中" if gb.get("running") else "未运行"),
-            fg=OK if gb.get("registered") else MUTED,
-        )
+        if total > 1:
+            self.gb_summary.config(
+                text=f"已注册 {gb.get('registered_count', 0)}/{total}",
+                fg=OK if gb.get("registered") else MUTED)
+        else:
+            self.gb_summary.config(
+                text="已注册" if gb.get("registered")
+                else ("运行中" if gb.get("running") else "未运行"),
+                fg=OK if gb.get("registered") else MUTED,
+            )
         self._render_ptz_state()
 
     def _render_log(self):
@@ -2394,6 +4691,7 @@ def stop_all():
 
 
 def main():
+    install_crash_handlers()
     # 命令行兜底：供脚本和打包自检使用，不占界面入口
     if "--start-all" in sys.argv:
         start_all()

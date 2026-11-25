@@ -36,8 +36,12 @@ for _p in (HERE, _ROOT):
 
 try:  # 包导入（打包后与 --service 分流）
     from .ptz import PtzController, parse_ptz_cmd  # noqa: F401
+    from . import alarm as alarm_mod
+    from . import transport as sip_transport
 except ImportError:  # 直接运行脚本
     from ptz import PtzController, parse_ptz_cmd  # noqa: F401,E402
+    import alarm as alarm_mod  # noqa: E402
+    import transport as sip_transport  # noqa: E402
 
 import paths  # noqa: E402
 
@@ -77,8 +81,27 @@ DOMAIN = CFG["server"]["domain"]
 DEV = CFG["device"]
 DEVICE_ID = DEV["id"]
 PASSWORD = DEV["password"]
-LOCAL_PORT = int(DEV.get("local_port", 15090))
+# 接入形态：nvr = 一个设备带 N 个通道；ipc = 每个通道一台独立设备。
+# IPC 形态由客户端为每路起一个进程，用环境变量告诉本进程是哪一路。
+DEVICE_MODE = str(CFG.get("device_mode") or "nvr").lower()
+_IPC_ENV = os.environ.get("USB_SIM_GB_CHANNEL_INDEX", "")
+try:
+    IPC_INDEX = int(_IPC_ENV) if _IPC_ENV != "" else None
+except ValueError:
+    IPC_INDEX = None
+if IPC_INDEX is not None and IPC_INDEX < 0:
+    IPC_INDEX = None
+IPC_MODE = IPC_INDEX is not None
+LOCAL_PORT = int(os.environ.get("USB_SIM_GB_LOCAL_PORT")
+                 or DEV.get("local_port", 15090))
+# 信令传输：udp（设备监听端口，平台回包）或 tcp（设备主动连平台并保持长连接）。
+# 真实 IPC/NVR 的 GB28181 配置项里就是这一对单选。
+SIP_TRANSPORT = str(DEV.get("sip_transport", "udp") or "udp").lower()
+if SIP_TRANSPORT not in ("udp", "tcp"):
+    SIP_TRANSPORT = "udp"
 REGISTER_EXPIRE = int(DEV.get("register_expire", 3600))
+# 平台可能在 200 OK 里给出不同的有效期，按实际值刷新
+register_expires = REGISTER_EXPIRE
 HEARTBEAT = int(DEV.get("heartbeat", 60))
 # wvp 只在心跳参数与库中默认值（60s/3 次）不同时，才把 BasicParam 里的
 # PositionCapability 写回设备；默认给 5 次以触发该更新。
@@ -92,6 +115,240 @@ POSITION_INTERVAL = max(1, int(DEV.get("position_interval", 5)))
 CH = CFG["channel"]
 CHANNEL_ID = CH["id"]
 CHANNEL_NAME = CH.get("name", "USB Camera")
+# 目录里的默认通道名用原始值；IPC 形态会把 CHANNEL_ID/CHANNEL_NAME 换成该路自己的
+BASE_CHANNEL_ID = CHANNEL_ID
+BASE_CHANNEL_NAME = CHANNEL_NAME
+
+
+def _ipc_index_id(index):
+    """第 index 路（0 起）在 IPC 形态下的设备 ID：设备自己就是通道。"""
+    items = CH.get("items") or []
+    if isinstance(items, list) and 0 <= index < len(items):
+        cid = str((items[index] or {}).get("id") or "").strip()
+        if cid:
+            return cid
+    prefix = str(BASE_CHANNEL_ID)[:-4]
+    try:
+        base = int(str(BASE_CHANNEL_ID)[-4:])
+    except ValueError:
+        base = 1
+    return f"{prefix}{base + index:04d}"
+
+
+if IPC_MODE:
+    # 独立设备形态：设备 ID 等于自己的通道 ID，和多数 IPC 的实际行为一致
+    DEVICE_ID = _ipc_index_id(IPC_INDEX)
+    over = ((CH.get("items") or [])[IPC_INDEX]
+            if 0 <= IPC_INDEX < len(CH.get("items") or []) else {})
+    CHANNEL_ID = DEVICE_ID
+    CHANNEL_NAME = str((over or {}).get("name") or CHANNEL_NAME)
+
+# 目录/录像应答按整包字节分片：UDP 报文超过路径 MTU 会被整包丢弃
+CATALOG_LIMIT = CFG.get("catalog") or {}
+CATALOG_BATCH_BYTES = int(CATALOG_LIMIT.get("batch_bytes", 1200) or 0)
+CATALOG_BATCH_ITEMS = int(CATALOG_LIMIT.get("batch_items", 0) or 0)
+RECORD_BATCH_BYTES = 1200
+
+# --------------------------------------------------------------------------
+# 报警与品牌画像
+# --------------------------------------------------------------------------
+ALARM_PATH = os.path.join(paths.CONFIG_DIR, "alarm.json")
+ALARM_DEFAULT = {
+    "enabled": True,
+    "armed": True,
+    "profile": "generic_ipc",
+    "channels": 0,
+    "loop_interval": 30,
+}
+
+
+def _load_alarm_cfg():
+    data = dict(ALARM_DEFAULT)
+    try:
+        with open(ALARM_PATH, "r", encoding="utf-8-sig") as f:
+            loaded = json.load(f) or {}
+        if isinstance(loaded, dict):
+            data.update(loaded)
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+ALARM_CFG = _load_alarm_cfg()
+ALARM_KINDS = {}
+ALARM_KINDS.update(
+    {k: ("video", v[0], v[1]) for k, v in alarm_mod.VIDEO_TYPES.items()})
+ALARM_KINDS.update(
+    {k: ("device", v[0], v[1], v[2]) for k, v in alarm_mod.DEVICE_TYPES.items()})
+ALARM_STATE = {
+    "enabled": bool(ALARM_CFG.get("enabled", True)),
+    "armed": bool(ALARM_CFG.get("armed", True)),
+    "last": None,
+    "sent": 0,
+}
+ALARM_LOOP = {"enabled": False, "interval": 30, "type": "motion",
+              "priority": 1, "device_id": ""}
+
+
+def _profile():
+    return alarm_mod.profile(str(ALARM_CFG.get("profile") or "generic_ipc"))
+
+
+def _media_channels():
+    """采集路数：列表按实际通道数，单路摄像头返回 0 沿用报警配置。"""
+    try:
+        with open(os.path.join(paths.CONFIG_DIR, "onvif.json"),
+                  "r", encoding="utf-8-sig") as f:
+            src = (json.load(f) or {}).get("source") or {}
+    except (OSError, ValueError):
+        return 0
+    raw = src.get("channels")
+    if isinstance(raw, list):
+        return max(1, min(8, len(raw)))
+    try:
+        count = int(raw or 1)
+    except (TypeError, ValueError):
+        count = 1
+    if count > 1:
+        return min(8, count)
+    if str(src.get("type") or "camera").lower() == "camera":
+        return 0
+    return 1
+
+
+def _global_channel_count():
+    """整机通道数：模拟源路数优先，其次报警配置，最后跟随品牌画像。"""
+    media = _media_channels()
+    if media:
+        return media
+    prof = _profile()
+    try:
+        count = int(ALARM_CFG.get("channels") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count <= 0:
+        count = int(prof.get("channels", 1))
+    return max(1, min(64, count))
+
+
+def channel_count():
+    """本进程负责的通道数：IPC 形态每台设备只有一个通道。"""
+    return 1 if IPC_MODE else _global_channel_count()
+
+
+def _global_channel_ids():
+    """整机通道号：配置里的通道表优先，否则在基础通道号上按末四位递增。"""
+    count = _global_channel_count()
+    items = (CH or {}).get("items") or []
+    if isinstance(items, list) and len(items) >= count:
+        ids = [str((item or {}).get("id") or "").strip()
+               for item in items[:count]]
+        if all(ids):
+            return ids
+    if count == 1:
+        return [BASE_CHANNEL_ID]
+    prefix = BASE_CHANNEL_ID[:-4]
+    try:
+        base = int(BASE_CHANNEL_ID[-4:])
+    except ValueError:
+        base = 1
+    return [f"{prefix}{base + i:04d}" for i in range(count)]
+
+
+def channel_ids():
+    """本进程对外声明的通道号：IPC 形态就是设备自己的 ID。"""
+    return [DEVICE_ID] if IPC_MODE else _global_channel_ids()
+
+
+def _global_channel_items():
+    """目录里每个通道的 ID、名称、厂商、型号、安装地址、经纬度。"""
+    ids = _global_channel_ids()
+    overrides = (CH or {}).get("items") or []
+    manufacturer, model, _firmware = _device_identity()
+    device_lon = DEV.get("longitude")
+    device_lat = DEV.get("latitude")
+    out = []
+    for index, cid in enumerate(ids):
+        over = {}
+        if isinstance(overrides, list) and index < len(overrides):
+            over = overrides[index] or {}
+        name = str(over.get("name") or "").strip()
+        if not name:
+            name = (BASE_CHANNEL_NAME if len(ids) == 1
+                    else f"{BASE_CHANNEL_NAME} {index + 1}")
+        # 通道没单独设位置时跟随设备位置，和真实 NVR 一致
+        try:
+            lon = float(over.get("longitude", device_lon))
+            lat = float(over.get("latitude", device_lat))
+        except (TypeError, ValueError):
+            lon = float(device_lon or 0)
+            lat = float(device_lat or 0)
+        out.append({
+            "id": cid,
+            "name": name,
+            "manufacturer": str(over.get("manufacturer") or manufacturer),
+            "model": str(over.get("model") or model),
+            "address": str(over.get("address") or "Address"),
+            "longitude": lon,
+            "latitude": lat,
+        })
+    return out
+
+
+def channel_items():
+    """本进程要上目录的通道：IPC 形态只有自己这一条。"""
+    items = _global_channel_items()
+    if IPC_MODE:
+        return [items[min(IPC_INDEX, len(items) - 1)]]
+    return items
+
+
+def _channel_from_request(msg, media):
+    """从 INVITE 的 Request-URI 或 SDP u= 识别点播的是哪个通道。"""
+    ids = channel_ids()
+    text = f"{msg.get('start') or ''} {media.get('url') or ''}"
+    for cid in ids:
+        if cid and cid in text:
+            return cid
+    return ids[0]
+
+
+def _channel_stream_path(channel_id):
+    """通道对应的 MediaMTX 路径；第一路沿用 live。
+
+    IPC 形态下每台设备只管自己那一路，必须用全局索引找流；
+    用本进程的单通道列表会永远算出 live。
+    """
+    if IPC_MODE:
+        index = IPC_INDEX
+    else:
+        ids = _global_channel_ids()
+        try:
+            index = ids.index(channel_id)
+        except ValueError:
+            index = 0
+    return "live" if index <= 0 else f"live_{index + 1}"
+
+
+def alarm_channel(device_id=""):
+    """报警归属通道：显式指定优先，否则第一个通道。"""
+    ids = channel_ids()
+    if device_id and device_id in ids:
+        return device_id
+    return ids[0]
+
+
+def save_alarm_state():
+    _write_runtime("alarm_state.json", {
+        "enabled": ALARM_STATE["enabled"],
+        "armed": ALARM_STATE["armed"],
+        "sent": ALARM_STATE["sent"],
+        "last": ALARM_STATE["last"],
+        "channels": channel_ids(),
+        "profile": ALARM_CFG.get("profile", "generic_ipc"),
+        "loop": dict(ALARM_LOOP),
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
 
 MEDIA = CFG["media"]
 RTSP_URL_CFG = MEDIA.get("rtsp_url", "auto")
@@ -109,28 +366,63 @@ XML_HEAD = f'<?xml version="1.0" encoding="{XML_CHARSET}"?>\r\n'
 
 UA = "CamSimGBS/1.0"
 
-# GB28181 平台下发云台时与本地控制口共用同一个状态机
-PTZ = PtzController(os.path.join(RUNTIME_DIR, "gb_ptz.json"))
-PLAYBACK_PATH = os.path.join(RUNTIME_DIR, "gb_playback.json")
-CONTROL_PORT = int(DEV.get("control_port", 15091))
+# GB28181 平台下发云台时与本地控制口共用同一个状态机。
+# IPC 形态每台设备一份，避免多进程互相覆盖。
+_PTZ_NAME = "gb_ptz.json"
+if IPC_MODE:
+    _PTZ_NAME = f"gb_ptz_{IPC_INDEX + 1}.json"
+PTZ = PtzController(os.path.join(RUNTIME_DIR, _PTZ_NAME))
+RECORD_DIR = os.path.join(RUNTIME_DIR, "records")
 
-current_session = {"mode": "idle", "start": None, "end": None,
-                   "started_at": None, "target": None}
+
+def _record_dir():
+    """录像目录与客户端保持一致（recording.json 的 dir 可指向其他磁盘）。"""
+    try:
+        with open(os.path.join(paths.CONFIG_DIR, "recording.json"),
+                  "r", encoding="utf-8-sig") as f:
+            path = str((json.load(f) or {}).get("dir") or "").strip()
+    except (OSError, ValueError):
+        path = ""
+    if not path:
+        return RECORD_DIR
+    if not os.path.isabs(path):
+        path = os.path.join(paths.APP_DIR, path)
+    return os.path.normpath(path)
+CONTROL_PORT = int(os.environ.get("USB_SIM_GB_CONTROL_PORT")
+                   or DEV.get("control_port", 15091))
 
 
 def detect_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """SIP 身份地址：network.json 指定优先，否则取到平台的实际出网地址。
+
+    多网卡 / VPN 时到平台的路由和默认路由往往不是同一张网卡，
+    和设备用自身网卡地址对接平台的行为一致。
+    """
     try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        s.close()
+        with open(os.path.join(paths.CONFIG_DIR, "network.json"),
+                  "r", encoding="utf-8-sig") as f:
+            ip = str((json.load(f) or {}).get("ip") or "").strip()
+        if ip and ip.lower() != "auto":
+            return ip
+    except (OSError, ValueError):
+        pass
+    for target in ((SERVER_IP, SERVER_PORT), ("8.8.8.8", 80)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(target)
+            return s.getsockname()[0]
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return "127.0.0.1"
 
 
-def _rtsp_url():
-    """媒体源地址；auto 时按 onvif.json 的 RTSP 认证配置拼凭据。"""
+def _rtsp_url(path="live"):
+    """媒体源地址；auto 时按 onvif.json 的 RTSP 认证配置拼凭据。
+
+    path 对应多路模拟的 MediaMTX 路径：live / live_2 / live_3 …
+    """
     if RTSP_URL_CFG not in ("auto", "", None):
         return RTSP_URL_CFG
     userinfo = ""
@@ -144,15 +436,37 @@ def _rtsp_url():
             userinfo = f"{user}:{pwd}@"
     except (OSError, ValueError):
         pass
-    return f"rtsp://{userinfo}127.0.0.1:8554/live"
+    return f"rtsp://{userinfo}127.0.0.1:8554/{path}"
 
 
 LOCAL_IP = detect_ip()
 RTSP_URL = _rtsp_url()
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("0.0.0.0", LOCAL_PORT))
-sock.settimeout(1.0)
+# 传输层：UDP 监听本机端口，TCP 主动连平台并复用长连接
+TRANSPORT = sip_transport.create(SIP_TRANSPORT, "0.0.0.0", LOCAL_PORT,
+                                 SERVER_IP, SERVER_PORT, log=log)
+
+
+def sent_by():
+    """Via/Contact 的 sent-by。
+
+    TCP 下本地端口由系统分配，必须用实际连接的端口，不能写配置里的
+    UDP 监听端口，否则平台按 Contact 回送请求会打到错的端口。
+    """
+    return f"{LOCAL_IP}:{TRANSPORT.local_port() or LOCAL_PORT}"
+
+
+def via_value(branch=None):
+    branch = branch or f"z9hG4bK{uuid.uuid4().hex[:12]}"
+    if SIP_TRANSPORT == "tcp":
+        return f"SIP/2.0/TCP {sent_by()};rport;branch={branch};transport=tcp"
+    return f"SIP/2.0/UDP {sent_by()};rport;branch={branch}"
+
+
+def contact_value():
+    if SIP_TRANSPORT == "tcp":
+        return f"<sip:{DEVICE_ID}@{sent_by()};transport=tcp>"
+    return f"<sip:{DEVICE_ID}@{sent_by()}>"
 
 TAG = uuid.uuid4().hex[:10]
 CALL_ID = uuid.uuid4().hex + "@" + LOCAL_IP
@@ -163,10 +477,10 @@ nonce = ""
 realm = DOMAIN
 qop = ""
 
-stop_event = threading.Event()
-stream_thread = None
-stream_proc = None
-stream_lock = threading.Lock()
+# 每路点播一个独立流实例：Call-ID 为主键，通道用于同通道替换。
+# 真实设备一个通道同一时间只推一路，但不同通道可以并发推流。
+STREAMS = {}             # call_id -> {"call_id","channel","stop","proc","mode","target"}
+STREAMS_LOCK = threading.Lock()
 
 TRAFFIC_LOCK = threading.Lock()
 TRAFFIC = {
@@ -188,14 +502,121 @@ def _traffic_add(tx=0, rx=0, rtp=0, packets=0):
             TRAFFIC["rtp_packets"] += packets
 
 
-def send_sip(data, addr):
+def send_sip(data, addr=None):
+    """发送一条信令。TCP 下 addr 忽略，统一走平台长连接。"""
     try:
-        sock.sendto(data, addr)
-        _traffic_add(tx=len(data), rx=0)
-        with TRAFFIC_LOCK:
-            TRAFFIC["sip_tx"] += len(data)
-    except OSError:
-        pass
+        ok = TRANSPORT.send(data, addr)
+    except OSError as exc:
+        target = f"{addr[0]}:{addr[1]}" if addr else "平台"
+        log(f"[SIP] 发送失败 -> {target}: {exc}")
+        return False
+    if not ok:
+        if SIP_TRANSPORT == "tcp":
+            log("[SIP] TCP 未连接，本次发送丢弃，下一次请求会重连")
+        return False
+    _traffic_add(tx=len(data), rx=0)
+    with TRAFFIC_LOCK:
+        TRAFFIC["sip_tx"] += len(data)
+    return True
+
+
+# --------------------------------------------------------------------------
+# SIP 客户端事务：UDP 重传（RFC 3261 T1/T2/Timer F）
+# --------------------------------------------------------------------------
+
+T1 = 0.5
+T2 = 4.0
+TIMER_F = 32.0
+TXN_LOCK = threading.Lock()
+TXNS = {}
+SEEN_LOCK = threading.Lock()
+SEEN = {}
+SEEN_TTL = 40.0
+REPLY_DATA = [None]
+
+
+def _branch_of(text: str) -> str:
+    m = re.search(r"branch=(z9hG4bK[^\s;]+)", text)
+    return m.group(1) if m else ""
+
+
+def send_request(data, addr, name="SIP", on_timeout=None):
+    """发送请求并按事务重传；返回是否发出。"""
+    branch = _branch_of(data.decode("utf-8", "ignore"))
+    now = time.time()
+    if not send_sip(data, addr):
+        # 没发出去就不该挂在事务表里等 32 秒超时；TCP 未连上时由主循环
+        # 用 5 秒间隔重试
+        return False
+    if branch:
+        with TXN_LOCK:
+            if len(TXNS) > 200:
+                oldest = min(TXNS, key=lambda k: TXNS[k]["at"])
+                TXNS.pop(oldest, None)
+            TXNS[branch] = {"data": data, "addr": addr, "name": name,
+                            "at": now, "interval": T1,
+                            "deadline": now + TIMER_F,
+                            "on_timeout": on_timeout}
+    return True
+
+
+def _txn_resolve(msg):
+    branch = _branch_of(msg["headers"].get("via", ""))
+    if not branch:
+        return
+    with TXN_LOCK:
+        TXNS.pop(branch, None)
+
+
+def txn_tick():
+    """主循环调用：重传未应答的请求，超时后回调。
+
+    TCP 是可靠传输，不重传；但 Timer F 的超时语义保留，
+    注册/点播失败仍要能降级。
+    """
+    now = time.time()
+    reliable = SIP_TRANSPORT == "tcp"
+    retry, expired = [], []
+    with TXN_LOCK:
+        for branch, txn in list(TXNS.items()):
+            if now >= txn["deadline"]:
+                del TXNS[branch]
+                expired.append(txn)
+            elif not reliable and now - txn["at"] >= txn["interval"]:
+                txn["at"] = now
+                txn["interval"] = min(txn["interval"] * 2, T2)
+                retry.append(txn)
+    for txn in retry:
+        send_sip(txn["data"], txn["addr"])
+    for txn in expired:
+        log(f"[SIP] {txn['name']} 超时（{int(TIMER_F)}s 无响应）")
+        callback = txn.get("on_timeout")
+        if callback:
+            callback()
+
+
+def _request_key(msg) -> str:
+    h = msg["headers"]
+    return (f"{h.get('call-id', '')}|{h.get('cseq', '')}|"
+            f"{_branch_of(h.get('via', ''))}")
+
+
+def _seen_get(key, now):
+    with SEEN_LOCK:
+        entry = SEEN.get(key)
+        if entry and now - entry["at"] < SEEN_TTL:
+            return entry
+        if entry:
+            SEEN.pop(key, None)
+    return None
+
+
+def _seen_put(key, data, now):
+    with SEEN_LOCK:
+        SEEN[key] = {"data": data, "at": now}
+        if len(SEEN) > 200:
+            for old in sorted(SEEN, key=lambda k: SEEN[k]["at"])[:50]:
+                SEEN.pop(old, None)
 
 
 # --------------------------------------------------------------------------
@@ -212,14 +633,23 @@ def next_cseq() -> int:
 
 
 def parse_sip(data: bytes):
-    text = data.decode("utf-8", "ignore")
-    head, sep, body = text.partition("\r\n\r\n")
-    lines = head.split("\r\n")
+    head_raw, _sep, body_raw = data.partition(b"\r\n\r\n")
+    text = head_raw.decode("utf-8", "ignore")
+    lines = text.split("\r\n")
     headers = {}
     for line in lines[1:]:
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+    # 平台下发多为 GB2312/GB18030，按 XML 声明解码，否则中文会乱码
+    charset = "utf-8"
+    m = re.search(rb'encoding="([A-Za-z0-9_-]+)"', body_raw[:200])
+    if m:
+        charset = m.group(1).decode("ascii", "ignore")
+    try:
+        body = body_raw.decode(charset, "ignore")
+    except LookupError:
+        body = body_raw.decode("utf-8", "ignore")
     return {"start": lines[0] if lines else "", "headers": headers, "body": body}
 
 
@@ -227,12 +657,12 @@ def build_register(cseq: int, auth: str = None) -> bytes:
     uri = f"sip:{DOMAIN}@{SERVER_ID}"
     lines = [
         f"REGISTER {uri} SIP/2.0",
-        f"Via: SIP/2.0/UDP {LOCAL_IP}:{LOCAL_PORT};rport;branch=z9hG4bK{uuid.uuid4().hex[:12]}",
+        f"Via: {via_value()}",
         f"From: <sip:{DEVICE_ID}@{DOMAIN}>;tag={TAG}",
         f"To: <sip:{DEVICE_ID}@{DOMAIN}>",
         f"Call-ID: {CALL_ID}",
         f"CSeq: {cseq} REGISTER",
-        f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>",
+        f"Contact: {contact_value()}",
         "Max-Forwards: 70",
         f"User-Agent: {UA}",
         f"X-GB-Ver: {GB_VER}",
@@ -244,10 +674,19 @@ def build_register(cseq: int, auth: str = None) -> bytes:
     return "\r\n".join(lines).encode("utf-8")
 
 
+def _register_timeout():
+    """注册事务 32 秒无响应：按真实设备行为降为未注册，进入重试。"""
+    global registered
+    if registered:
+        registered = False
+        save_reg_state(False, "register timeout")
+
+
 def send_register(auth: str = None):
     cseq = next_cseq()
     log(f"[SIP] REGISTER -> {SERVER_IP}:{SERVER_PORT} (CSeq {cseq})")
-    send_sip(build_register(cseq, auth), (SERVER_IP, SERVER_PORT))
+    send_request(build_register(cseq, auth), (SERVER_IP, SERVER_PORT),
+                 "REGISTER", _register_timeout)
 
 
 def handle_401(headers):
@@ -282,15 +721,17 @@ def handle_401(headers):
 def build_message(body: str, cseq: int, to_id: str = None) -> bytes:
     to_id = to_id or SERVER_ID
     uri = f"sip:{to_id}@{DOMAIN}"
-    payload = body.encode("utf-8")
+    # XML 声明是 GB2312/GB18030，正文必须按声明编码，否则平台按声明解码会乱码。
+    # GB18030 是 GB2312 的超集，双字节部分字节一致，两种声明下都能正确解码。
+    payload = body.encode("gb18030", "ignore")
     lines = [
         f"MESSAGE {uri} SIP/2.0",
-        f"Via: SIP/2.0/UDP {LOCAL_IP}:{LOCAL_PORT};rport;branch=z9hG4bK{uuid.uuid4().hex[:12]}",
+        f"Via: {via_value()}",
         f"From: <sip:{DEVICE_ID}@{DOMAIN}>;tag={TAG}",
         f"To: <sip:{to_id}@{DOMAIN}>",
         f"Call-ID: {CALL_ID}",
         f"CSeq: {cseq} MESSAGE",
-        f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>",
+        f"Contact: {contact_value()}",
         "Max-Forwards: 70",
         f"User-Agent: {UA}",
         "Content-Type: Application/MANSCDP+xml",
@@ -301,8 +742,9 @@ def build_message(body: str, cseq: int, to_id: str = None) -> bytes:
     return "\r\n".join(lines).encode("utf-8") + payload
 
 
-def send_message(body: str):
-    send_sip(build_message(body, next_cseq()), (SERVER_IP, SERVER_PORT))
+def send_message(body: str, name="MESSAGE"):
+    send_request(build_message(body, next_cseq()), (SERVER_IP, SERVER_PORT),
+                 name)
 
 
 def send_keepalive():
@@ -330,12 +772,13 @@ def build_response(req, code: int, reason: str, body: str = "",
         lines.append(f"Call-ID: {h['call-id']}")
     if "cseq" in h:
         lines.append(f"CSeq: {h['cseq']}")
-    lines.append(f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>")
+    lines.append(f"Contact: {contact_value()}")
     lines.append(f"User-Agent: {UA}")
     for item in (extra_headers or []):
         lines.append(item)
     if body:
-        payload = body.encode("utf-8")
+        # XML 声明是 GB2312/GB18030，正文必须按声明编码，否则中文报警描述会乱码
+        payload = body.encode("gb18030", "ignore")
         if content_type:
             lines.append(f"Content-Type: {content_type}")
         lines.append(f"Content-Length: {len(payload)}")
@@ -347,8 +790,11 @@ def build_response(req, code: int, reason: str, body: str = "",
 
 def reply(addr, req, code=200, reason="OK", body="", content_type=None,
           extra_headers=None):
-    send_sip(build_response(req, code, reason, body, content_type,
-                            extra_headers), addr)
+    data = build_response(req, code, reason, body, content_type,
+                          extra_headers)
+    send_sip(data, addr)
+    # 平台重发同一请求（同 Call-ID/CSeq/branch）时直接重发这条响应
+    REPLY_DATA[0] = data
 
 
 # --------------------------------------------------------------------------
@@ -365,37 +811,108 @@ def sn_of(body: str) -> str:
     return m.group(1) if m else "1"
 
 
-def on_catalog(sn):
-    body = (
+def _device_identity():
+    """品牌画像优先；通用画像沿用配置文件里的厂商型号。"""
+    key = str(ALARM_CFG.get("profile") or "generic_ipc")
+    prof = alarm_mod.profile(key)
+    if key in alarm_mod.PROFILES and key != "generic_ipc":
+        return (prof["manufacturer"], prof["model"], prof["firmware"])
+    if IPC_MODE:
+        # 独立设备形态下每台设备可以用通道表里自己的厂商/型号
+        items = CH.get("items") or []
+        over = items[IPC_INDEX] if 0 <= IPC_INDEX < len(items) else {}
+        return (str((over or {}).get("manufacturer") or DEV.get("manufacturer", "USB")),
+                str((over or {}).get("model") or DEV.get("model", "USB-CAM-1080P")),
+                str(DEV.get("firmware", "1.0.0")))
+    return (DEV.get("manufacturer", "USB"),
+            DEV.get("model", "USB-CAM-1080P"),
+            DEV.get("firmware", "1.0.0"))
+
+
+def _channel_xml(item):
+    return (
+        f"<Item><DeviceID>{item['id']}</DeviceID>"
+        f"<Name>{item['name']}</Name>"
+        f"<Manufacturer>{item['manufacturer']}</Manufacturer>"
+        f"<Model>{item['model']}</Model><Owner>Owner</Owner>"
+        f"<CivilCode>{DEV.get('civil_code', '340200')}</CivilCode>"
+        f"<Address>{item['address']}</Address>"
+        f"<Parental>0</Parental><ParentID>{DEVICE_ID}</ParentID>"
+        "<SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy>"
+        f"<Status>ON</Status>"
+        f"<Longitude>{item['longitude']:.6f}</Longitude>"
+        f"<Latitude>{item['latitude']:.6f}</Latitude>"
+        f"<Position>{POSITION_CAPABILITY}</Position></Item>"
+    )
+
+
+def _catalog_body(sn, total, items):
+    return (
         XML_HEAD
         + f"<Response><CmdType>Catalog</CmdType><SN>{sn}</SN>"
-        f"<DeviceID>{DEVICE_ID}</DeviceID><SumNum>1</SumNum>"
-        f'<DeviceList Num="1"><Item>'
-        f"<DeviceID>{CHANNEL_ID}</DeviceID><Name>{CHANNEL_NAME}</Name>"
-        f"<Manufacturer>{DEV.get('manufacturer', 'USB')}</Manufacturer>"
-        f"<Model>{DEV.get('model', 'USB-CAM-1080P')}</Model><Owner>Owner</Owner>"
-        f"<CivilCode>{DEV.get('civil_code', '340200')}</CivilCode><Address>Address</Address>"
-        f"<Parental>0</Parental><ParentID>{DEVICE_ID}</ParentID>"
-        f"<SafetyWay>0</SafetyWay><RegisterWay>1</RegisterWay><Secrecy>0</Secrecy>"
-        f"<Status>ON</Status><Position>{POSITION_CAPABILITY}</Position>"
-        f"</Item></DeviceList></Response>"
+        f"<DeviceID>{DEVICE_ID}</DeviceID><SumNum>{total}</SumNum>"
+        f'<DeviceList Num="{len(items)}">'
+        f'{"".join(_channel_xml(item) for item in items)}</DeviceList></Response>'
     )
-    send_message(body)
-    log("[SIP] Catalog 应答")
+
+
+def on_catalog(sn):
+    """目录应答按整包字节分片：SumNum 是总数，Num 是本包条数。
+
+    平台按 SumNum 判断收齐，分片后语义不变；每片独立 branch / CSeq。
+    """
+    items_list = channel_items()
+    total = len(items_list)
+    batches, current = [], []
+    for item in items_list:
+        over_items = (CATALOG_BATCH_ITEMS
+                      and len(current) + 1 > CATALOG_BATCH_ITEMS)
+        over_bytes = (CATALOG_BATCH_BYTES and current
+                      and len(build_message(
+                          _catalog_body(sn, total, current + [item]), 1))
+                      > CATALOG_BATCH_BYTES)
+        if current and (over_items or over_bytes):
+            batches.append(current)
+            current = [item]
+        else:
+            current.append(item)
+    batches.append(current)
+
+    for index, batch in enumerate(batches, 1):
+        body = _catalog_body(sn, total, batch)
+        size = len(build_message(body, 1))
+        send_message(body)
+        over = (CATALOG_BATCH_BYTES and size > CATALOG_BATCH_BYTES)
+        log(f"[SIP] Catalog 应答 第 {index}/{len(batches)} 包，"
+            f"本包 {len(batch)}/{total} 通道，{size} 字节"
+            + ("（单通道超限）" if over else ""))
+        if index < len(batches):
+            # 间隔留足：走隧道时连续 UDP 突发容易丢包
+            time.sleep(0.1)
+
+
+def _own_position():
+    """本进程上报的位置：IPC 形态用自己通道的位置，NVR 用设备位置。"""
+    if IPC_MODE:
+        item = channel_items()[0]
+        return float(item["longitude"]), float(item["latitude"])
+    return float(LONGITUDE or 0), float(LATITUDE or 0)
 
 
 def on_device_info(sn):
+    manufacturer, model, firmware = _device_identity()
+    lon, lat = _own_position()
     body = (
         XML_HEAD
         + f"<Response><CmdType>DeviceInfo</CmdType><SN>{sn}</SN>"
         f"<DeviceID>{DEVICE_ID}</DeviceID><Result>OK</Result>"
         f"<DeviceName>{CHANNEL_NAME}</DeviceName>"
-        f"<Manufacturer>{DEV.get('manufacturer', 'USB')}</Manufacturer>"
-        f"<Model>{DEV.get('model', 'USB-CAM-1080P')}</Model>"
-        f"<Firmware>{DEV.get('firmware', '1.0.0')}</Firmware>"
-        f"<Channel>1</Channel>"
+        f"<Manufacturer>{manufacturer}</Manufacturer>"
+        f"<Model>{model}</Model>"
+        f"<Firmware>{firmware}</Firmware>"
+        f"<Channel>{channel_count()}</Channel>"
         f"<PositionCapability>{POSITION_CAPABILITY}</PositionCapability>"
-        f"<Longitude>{LONGITUDE}</Longitude><Latitude>{LATITUDE}</Latitude>"
+        f"<Longitude>{lon}</Longitude><Latitude>{lat}</Latitude>"
         f"</Response>"
     )
     send_message(body)
@@ -475,6 +992,10 @@ def _parse_time(text, default):
 
 
 def _write_runtime(name, data):
+    # IPC 形态多进程并存，每个进程写自己那份，避免互相覆盖
+    if IPC_MODE:
+        stem, ext = os.path.splitext(name)
+        name = f"{stem}_{IPC_INDEX + 1}{ext}"
     try:
         os.makedirs(RUNTIME_DIR, exist_ok=True)
         path = os.path.join(RUNTIME_DIR, name)
@@ -486,44 +1007,142 @@ def _write_runtime(name, data):
         pass
 
 
+def _record_files():
+    """本地录像分片：[(start, end, path)]，按开始时间排序。"""
+    target = _record_dir()
+    try:
+        names = os.listdir(target)
+    except OSError:
+        return []
+    now = datetime.now()
+    items = []
+    for name in names:
+        if not name.lower().endswith((".ts", ".ps")):
+            continue
+        path = os.path.join(target, name)
+        try:
+            start = datetime.strptime(name[:-3], "%Y%m%d-%H%M%S")
+            mtime = datetime.fromtimestamp(os.path.getmtime(path))
+        except (OSError, ValueError):
+            continue
+        items.append([start, min(mtime, now), path])
+    items.sort(key=lambda item: item[0])
+    for idx, item in enumerate(items[:-1]):
+        nxt = items[idx + 1][0]
+        if item[0] < nxt < item[1]:
+            item[1] = nxt
+    return [tuple(item) for item in items]
+
+
 def _record_segments(body=""):
-    """按查询时间段生成假录像段，最多 8 段、每段 2 小时。"""
+    """按查询时间段裁剪本地录像目录，返回真实存在的录像段。"""
     now = datetime.now()
     default_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = _parse_time(_text_of(body, "StartTime"), default_start)
     end = _parse_time(_text_of(body, "EndTime"), now)
     if end <= start:
         start, end = default_start, now
-    if end - start > timedelta(hours=24):
-        start = end - timedelta(hours=24)
+
     segments = []
-    cursor = start
-    step = timedelta(hours=2)
-    while cursor < end and len(segments) < 8:
-        seg_end = min(cursor + step, end)
-        if seg_end - cursor >= timedelta(minutes=5):
-            segments.append((cursor, seg_end))
-        cursor = seg_end
+    for seg_start, seg_end, _path in _record_files():
+        s = max(seg_start, start)
+        e = min(seg_end, end)
+        if e - s < timedelta(seconds=1):
+            continue
+        if segments and (s - segments[-1][1]) <= timedelta(seconds=2):
+            segments[-1] = (segments[-1][0], e)
+        else:
+            segments.append((s, e))
+        if len(segments) >= 100:
+            break
     return segments
+
+
+def _parse_playback_range(url):
+    """解析回放 SDP 的 u= 行，兼容 channel:start:end 和 start:end。"""
+    if not url:
+        return None, None
+    stamps = [int(part) for part in url.split(":")
+              if part.isdigit() and len(part) >= 10]
+    if len(stamps) >= 2:
+        try:
+            return (datetime.fromtimestamp(stamps[0]),
+                    datetime.fromtimestamp(stamps[1]))
+        except (OverflowError, OSError, ValueError):
+            pass
+    return None, None
+
+
+def _epoch_range(start, end):
+    """t= 行里的 NTP 秒数；不是有效时间范围时返回空。"""
+    try:
+        s, e = int(start), int(end)
+    except (TypeError, ValueError):
+        return None, None
+    if s > 1000000000 and e > s:
+        return datetime.fromtimestamp(s), datetime.fromtimestamp(e)
+    return None, None
+
+
+def _playback_segments(start, end):
+    """回放请求对应的文件及文件内偏移、时长。"""
+    files = _record_files()
+    if not files:
+        return []
+    if start is None or end is None:
+        last = files[-1]
+        duration = max(1.0, (last[1] - last[0]).total_seconds())
+        return [(last[2], 0.0, duration)]
+    result = []
+    for file_start, file_end, path in files:
+        if file_end <= start or file_start >= end:
+            continue
+        offset = max(0.0, (start - file_start).total_seconds())
+        duration = (min(file_end, end)
+                    - max(file_start, start)).total_seconds()
+        if duration <= 0.5:
+            continue
+        result.append((path, offset, duration))
+    return result
 
 
 def on_record_info(sn, body=""):
     segments = _record_segments(body)
-    items = "".join(
-        f"<Item><DeviceID>{CHANNEL_ID}</DeviceID><Name>{CHANNEL_NAME}</Name>"
-        f"<StartTime>{start:%Y-%m-%dT%H:%M:%S}</StartTime>"
-        f"<EndTime>{end:%Y-%m-%dT%H:%M:%S}</EndTime>"
-        "<Secrecy>0</Secrecy><Type>time</Type></Item>"
-        for start, end in segments
-    )
-    resp = (
-        XML_HEAD
-        + f"<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN>"
-        f"<DeviceID>{CHANNEL_ID}</DeviceID><Name>{CHANNEL_NAME}</Name>"
-        f"<SumNum>{len(segments)}</SumNum>"
-        f'<RecordList Num="{len(segments)}">{items}</RecordList></Response>'
-    )
-    send_message(resp)
+    matched = re.search(r"<DeviceID>(\d+)</DeviceID>", body or "")
+    channel = channel_items()
+    info = next((c for c in channel if c["id"] == (matched.group(1)
+                                                  if matched else "")),
+                channel[0])
+    # 真实设备按条数分包发送，避免录像多时一条 UDP 超过 MTU 被分片丢弃
+    def record_body(block):
+        return (
+            XML_HEAD
+            + f"<Response><CmdType>RecordInfo</CmdType><SN>{sn}</SN>"
+            f"<DeviceID>{info['id']}</DeviceID><Name>{info['name']}</Name>"
+            f"<SumNum>{len(segments)}</SumNum>"
+            f'<RecordList Num="{len(block)}">{"".join(block)}</RecordList>'
+            "</Response>"
+        )
+
+    blocks, current = [], []
+    for start, end in segments:
+        item = (
+            f"<Item><DeviceID>{info['id']}</DeviceID>"
+            f"<Name>{info['name']}</Name>"
+            f"<StartTime>{start:%Y-%m-%dT%H:%M:%S}</StartTime>"
+            f"<EndTime>{end:%Y-%m-%dT%H:%M:%S}</EndTime>"
+            "<Secrecy>0</Secrecy><Type>time</Type></Item>"
+        )
+        if current and len(build_message(
+                record_body(current + [item]), 1)) > RECORD_BATCH_BYTES:
+            blocks.append(current)
+            current = []
+        current.append(item)
+    if current or not blocks:
+        blocks.append(current)
+
+    for block in blocks:
+        send_message(record_body(block), "RecordInfo")
     _write_runtime("gb_records.json", {
         "segments": [
             {"start": s.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -532,7 +1151,69 @@ def on_record_info(sn, body=""):
         ],
         "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
     })
-    log(f"[SIP] RecordInfo 应答（{len(segments)} 段）")
+    log(f"[SIP] RecordInfo 应答（{len(segments)} 段，{len(blocks)} 包）")
+
+
+def _update_alarm_config(**changes):
+    """布防状态属于设备配置，平台改了要落盘，重启后保持。"""
+    ALARM_CFG.update(changes)
+    try:
+        os.makedirs(paths.CONFIG_DIR, exist_ok=True)
+        tmp = ALARM_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(ALARM_CFG, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ALARM_PATH)
+    except OSError as exc:
+        log(f"[ALARM] 保存报警配置失败: {exc}")
+
+
+def trigger_alarm(kind, priority=1, description="", device_id=""):
+    """发送一条报警；撤防或未启用时不上报（真实设备行为）。
+
+    IPC 形态下报警命令会广播给所有设备，只处理属于自己通道的那条。
+    """
+    if IPC_MODE and device_id and device_id != DEVICE_ID:
+        return False, "不属于本设备"
+    if not ALARM_STATE["enabled"]:
+        return False, "报警上报未启用"
+    if not ALARM_STATE["armed"]:
+        return False, "设备已撤防"
+    spec = ALARM_KINDS.get(kind)
+    if not spec:
+        return False, f"未知报警类型 {kind}"
+    try:
+        priority = int(priority)
+    except (TypeError, ValueError):
+        priority = 1
+    if priority not in alarm_mod.PRIORITIES:
+        priority = 1
+
+    SN[0] += 1
+    sn = SN[0]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if spec[0] == "video":
+        alarm_type, name = spec[1], spec[2]
+        target = alarm_channel(device_id)
+        lon, lat = _own_position()
+        body = alarm_mod.video_alarm_xml(
+            XML_HEAD, sn, target, alarm_type, priority, stamp,
+            description or name, lon, lat)
+    else:
+        method, alarm_type, name = spec[1], spec[2], spec[3]
+        target = DEVICE_ID
+        body = alarm_mod.device_alarm_xml(
+            XML_HEAD, sn, target, method, alarm_type, priority, stamp,
+            description or name)
+
+    send_message(body, "Alarm")
+    info = {"kind": kind, "name": name, "priority": priority,
+            "device_id": target, "time": stamp,
+            "description": description or name}
+    ALARM_STATE["last"] = info
+    ALARM_STATE["sent"] = int(ALARM_STATE.get("sent", 0)) + 1
+    save_alarm_state()
+    log(f"[ALARM] 上报 {name} 级别={priority} 通道={target}")
+    return True, f"{name} 已上报"
 
 
 def on_device_control(sn, body):
@@ -549,7 +1230,21 @@ def on_device_control(sn, body):
     elif "GuardCmd" in body:
         log(f"[CTRL] GuardCmd {_text_of(body, 'GuardCmd')}")
     elif "AlarmCmd" in body:
-        log(f"[CTRL] AlarmCmd {_text_of(body, 'AlarmCmd')}")
+        cmd = _text_of(body, "AlarmCmd").strip()
+        if cmd == "1":
+            ALARM_STATE["armed"] = True
+            _update_alarm_config(armed=True)
+            desc = "布防"
+        elif cmd == "2":
+            ALARM_STATE["armed"] = False
+            _update_alarm_config(armed=False)
+            desc = "撤防"
+        elif cmd == "3":
+            desc = "报警复位"
+        else:
+            desc = f"AlarmCmd {cmd}"
+        save_alarm_state()
+        log(f"[CTRL] {desc}")
     elif "IFameCmd" in body:
         log(f"[CTRL] IFameCmd {_text_of(body, 'IFameCmd')}")
     elif "DragZoom" in body:
@@ -679,45 +1374,46 @@ class PSFixer:
         return bytes(out)
 
 
-def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live"):
-    global stream_proc
-    label = "回放" if mode == "playback" else "实时"
-    log(f"[MEDIA] 开始{label}推流 -> {ip}:{port} "
-        f"{'TCP' if tcp else 'UDP'} PT={pt} SSRC={ssrc:08X}")
-    cmd = [
-        paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp", "-i", RTSP_URL,
-        "-c:v", "copy", "-an", "-f", "vob", "-",
-    ]
+STREAM_LOG = os.path.join(LOG_DIR, "gb_stream.log")
+
+
+def _stream_log_file():
+    """ffmpeg 的 stderr 落到独立日志，推流异常时能查到原因。"""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                                creationflags=CREATE_NO_WINDOW)
+        if os.path.getsize(STREAM_LOG) > 2 * 1024 * 1024:
+            os.remove(STREAM_LOG)
+    except OSError:
+        pass
+    try:
+        return open(STREAM_LOG, "ab", buffering=0)
+    except OSError:
+        return subprocess.DEVNULL
+
+
+def _ps_pump(cmd, snd, ip, port, pt, ssrc, tcp, state, stream):
+    """启动 ffmpeg 读 PS，切片后作为 RTP 发送。
+
+    返回结束原因：stop（收到停止）、source（视频源结束）、send（RTP 发送失败）。
+    停止标志和进程句柄都在 stream 里，各通道互不影响。
+    """
+    stop = stream["stop"]
+    err_file = _stream_log_file()
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=err_file,
+            bufsize=0, creationflags=CREATE_NO_WINDOW)
     except OSError as exc:
         log(f"[MEDIA] 无法启动 ffmpeg: {exc}")
-        return
-    with stream_lock:
-        stream_proc = proc
+        if hasattr(err_file, "close"):
+            err_file.close()
+        return "source"
+    with STREAMS_LOCK:
+        stream["proc"] = proc
 
-    if tcp:
-        try:
-            snd = socket.create_connection((ip, port), timeout=5)
-            snd.settimeout(10)
-        except OSError as exc:
-            log(f"[MEDIA] TCP 连接平台失败: {exc}")
-            proc.terminate()
-            with stream_lock:
-                stream_proc = None
-            return
-    else:
-        snd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-    seq = random.randint(0, 65535)
-    start = time.time()
-    sent = 0
-    last_log = 0
     fixer = PSFixer()
+    reason = "source"
     try:
-        while not stop_event.is_set():
+        while not stop.is_set():
             chunk = proc.stdout.read(65536)
             if not chunk:
                 break
@@ -726,8 +1422,9 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live"):
                 continue
             for off in range(0, len(ps), RTP_PAYLOAD):
                 data = ps[off:off + RTP_PAYLOAD]
-                ts = int((time.time() - start) * 90000) & 0xFFFFFFFF
-                pkt = struct.pack("!BBHII", 0x80, pt, seq, ts, ssrc) + data
+                ts = int((time.time() - state["t0"]) * 90000) & 0xFFFFFFFF
+                pkt = struct.pack("!BBHII", 0x80, pt, state["seq"],
+                                  ts, ssrc) + data
                 try:
                     if tcp:
                         frame = struct.pack("!H", len(pkt)) + pkt
@@ -736,47 +1433,234 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live"):
                     else:
                         snd.sendto(pkt, (ip, port))
                         sent_bytes = len(pkt)
-                except OSError:
+                except OSError as exc:
+                    log(f"[MEDIA] RTP 发送中断（平台关闭连接或网络不可达）: {exc}")
+                    reason = "send"
                     break
                 _traffic_add(tx=sent_bytes, rtp=len(pkt), packets=1)
-                seq = (seq + 1) & 0xFFFF
-                sent += 1
-            if sent - last_log >= 500:
-                last_log = sent
-                log(f"[MEDIA] 已发送 {sent} 个 RTP 包")
+                state["seq"] = (state["seq"] + 1) & 0xFFFF
+                state["sent"] += 1
+            if reason == "send":
+                break
+            if state["sent"] - state["last_log"] >= 200:
+                state["last_log"] = state["sent"]
+                log(f"[MEDIA] 通道 {stream.get('channel') or '-'} "
+                    f"已发送 {state['sent']} 个 RTP 包")
     finally:
         try:
-            snd.close()
-        except OSError:
-            pass
-        try:
             proc.terminate()
         except OSError:
             pass
-        with stream_lock:
-            stream_proc = None
-        log(f"[MEDIA] {label}推流结束")
-
-
-def start_stream(ip, port, pt, ssrc, tcp=False, mode="live"):
-    global stream_thread
-    stop_stream()
-    stop_event.clear()
-    stream_thread = threading.Thread(
-        target=stream_worker, args=(ip, port, pt, ssrc, tcp, mode), daemon=True)
-    stream_thread.start()
-
-
-def stop_stream():
-    global stream_proc
-    stop_event.set()
-    with stream_lock:
-        proc = stream_proc
-    if proc:
         try:
-            proc.terminate()
-        except OSError:
-            pass
+            code = proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            code = proc.wait()
+        with STREAMS_LOCK:
+            if stream.get("proc") is proc:
+                stream["proc"] = None
+        if reason != "send" and not stop.is_set() and code != 0:
+            log(f"[MEDIA] 通道 {stream.get('channel') or '-'} "
+                f"ffmpeg 提前退出 code={code}，详见 logs/gb_stream.log")
+        if hasattr(err_file, "close"):
+            err_file.close()
+    return "stop" if stop.is_set() else reason
+
+
+def _media_ready():
+    """点播前探测媒体源；真实设备无源时回 488，而不是让平台等到超时。"""
+    m = re.match(r"rtsp://(?:[^@/]*@)?([^:/]+)(?::(\d+))?", RTSP_URL)
+    if not m:
+        return True
+    host = m.group(1)
+    port = int(m.group(2) or 554)
+    try:
+        socket.create_connection((host, port), timeout=1.0).close()
+        return True
+    except OSError:
+        return False
+
+
+def _live_cmd(path="live"):
+    return [
+        paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+        "-rtsp_transport", "tcp", "-i", _rtsp_url(path),
+        "-c:v", "copy", "-an", "-f", "vob", "-",
+    ]
+
+
+def _stream_list():
+    """当前活跃推流快照，供 runtime 和流量页使用。"""
+    with STREAMS_LOCK:
+        return [dict(s) for s in STREAMS.values() if not s["stop"].is_set()]
+
+
+def _refresh_playback_state():
+    """把活跃推流写进 runtime；多路并发时不能再互相覆盖成 idle。"""
+    active = _stream_list()
+    stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    if not active:
+        _write_runtime("gb_playback.json", {
+            "active": False, "mode": "idle", "count": 0,
+            "updated": stamp,
+        })
+        return
+    first = active[0]
+    _write_runtime("gb_playback.json", {
+        "active": True,
+        "mode": first.get("mode") or "live",
+        "target": first.get("target") or "",
+        "url": first.get("url") or "",
+        "start": first.get("start") or None,
+        "end": first.get("end") or None,
+        "count": len(active),
+        "channels": [s.get("channel") or "" for s in active],
+        "streams": [
+            {"channel": s.get("channel") or "",
+             "mode": s.get("mode") or "live",
+             "target": s.get("target") or "",
+             "call_id": s.get("call_id") or ""}
+            for s in active
+        ],
+        "updated": stamp,
+    })
+
+
+def _stream_summary():
+    """流量页显示用的聚合状态。"""
+    active = _stream_list()
+    if not active:
+        return {"mode": "idle", "target": ""}
+    modes = {s.get("mode") or "live" for s in active}
+    mode = "live" if "live" in modes else next(iter(modes))
+    if len(active) > 1:
+        return {"mode": mode, "target": f"{len(active)} 路"}
+    return {"mode": mode, "target": active[0].get("target") or ""}
+
+
+def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
+                  start=None, end=None, path="live", stream=None):
+    label = "回放" if mode == "playback" else "实时"
+    channel = stream.get("channel") or "-"
+    log(f"[MEDIA] 开始{label}推流 通道 {channel} -> {ip}:{port} "
+        f"{'TCP' if tcp else 'UDP'} PT={pt} SSRC={ssrc:08X}")
+
+    segments = []
+    if mode == "playback":
+        segments = _playback_segments(start, end)
+        if segments:
+            log(f"[MEDIA] 回放 {len(segments)} 个本地录像分段")
+        else:
+            log("[MEDIA] 没有匹配的录像文件，回退实时流")
+            mode = "live"
+            stream["mode"] = "live"
+
+    # 一次 INVITE 对应一次推流；媒体连接断开即结束，等待平台重新 INVITE
+    state = {"t0": time.time(), "seq": random.randint(0, 65535),
+             "sent": 0, "last_log": 0}
+    try:
+        if tcp:
+            try:
+                snd = socket.create_connection((ip, port), timeout=5)
+                snd.settimeout(10)
+            except OSError as exc:
+                log(f"[MEDIA] 连接平台失败: {exc}")
+                return
+        else:
+            snd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            if mode == "playback":
+                for path, offset, duration in segments:
+                    if stream["stop"].is_set():
+                        break
+                    cmd = [paths.ffmpeg_exe(), "-hide_banner",
+                           "-loglevel", "error"]
+                    if offset > 0:
+                        cmd += ["-ss", f"{offset:.3f}"]
+                    fmt = ("mpegts" if path.lower().endswith(".ts")
+                           else "mpeg")
+                    cmd += ["-re", "-f", fmt, "-i", path,
+                            "-t", f"{duration:.3f}",
+                            "-c:v", "copy", "-an", "-f", "vob", "-"]
+                    if _ps_pump(cmd, snd, ip, port, pt, ssrc,
+                                tcp, state, stream) in ("stop", "send"):
+                        break
+            else:
+                _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
+                         tcp, state, stream)
+        finally:
+            try:
+                snd.close()
+            except OSError:
+                pass
+    finally:
+        with STREAMS_LOCK:
+            if STREAMS.get(stream["call_id"]) is stream:
+                STREAMS.pop(stream["call_id"], None)
+        log(f"[MEDIA] {label}推流结束 通道 {channel}"
+            f"（已发送 {state['sent']} 个 RTP 包）")
+        _refresh_playback_state()
+
+
+def start_stream(ip, port, pt, ssrc, tcp=False, mode="live",
+                 start=None, end=None, path="live", call_id="", channel=""):
+    """启动一路推流。
+
+    同一通道重复点播会替换旧流；不同通道各起一个线程、一个 ffmpeg，
+    互不干扰。Call-ID 是 BYE 精确停止的依据。
+    """
+    call_id = call_id or f"local-{uuid.uuid4().hex}"
+    replaced = stop_stream(channel=channel) if channel else 0
+    if replaced:
+        log(f"[MEDIA] 通道 {channel} 重复点播，替换旧流（{replaced} 路）")
+
+    stream = {
+        "call_id": call_id,
+        "channel": channel,
+        "stop": threading.Event(),
+        "proc": None,
+        "mode": mode,
+        "target": f"{ip}:{port}",
+        "url": "",
+        "start": (start.strftime("%Y-%m-%dT%H:%M:%S")
+                  if hasattr(start, "strftime") else None),
+        "end": (end.strftime("%Y-%m-%dT%H:%M:%S")
+                if hasattr(end, "strftime") else None),
+    }
+    with STREAMS_LOCK:
+        STREAMS[call_id] = stream
+    _refresh_playback_state()
+    threading.Thread(
+        target=stream_worker,
+        args=(ip, port, pt, ssrc, tcp, mode, start, end, path, stream),
+        daemon=True).start()
+
+
+def stop_stream(call_id=None, channel=None):
+    """停止推流；不传参数时停全部。
+
+    BYE 用 Call-ID 精确停止；同通道替换用 channel。返回实际停止的路数。
+    """
+    with STREAMS_LOCK:
+        if call_id:
+            targets = [s for k, s in STREAMS.items() if k == call_id]
+        elif channel:
+            targets = [s for s in STREAMS.values()
+                       if s.get("channel") == channel]
+        else:
+            targets = list(STREAMS.values())
+    for stream in targets:
+        stream["stop"].set()
+        with STREAMS_LOCK:
+            proc = stream.get("proc")
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    if targets:
+        _refresh_playback_state()
+    return len(targets)
 
 
 # --------------------------------------------------------------------------
@@ -834,8 +1718,9 @@ def send_mobile_position():
         remain = max(0, int(MOBILE_SUB["until"] - time.time()))
 
     state = PTZ.snapshot()
-    longitude = float(LONGITUDE) + state.get("pan", 0.0) * 0.0002
-    latitude = float(LATITUDE) + state.get("tilt", 0.0) * 0.0002
+    base_lon, base_lat = _own_position()
+    longitude = base_lon + state.get("pan", 0.0) * 0.0002
+    latitude = base_lat + state.get("tilt", 0.0) * 0.0002
     sn = SN[0]
     SN[0] += 1
     body = (
@@ -851,12 +1736,12 @@ def send_mobile_position():
     payload = body.encode("gb18030", "ignore")
     lines = [
         f"NOTIFY sip:{SERVER_IP}:{SERVER_PORT} SIP/2.0",
-        f"Via: SIP/2.0/UDP {LOCAL_IP}:{LOCAL_PORT};rport;branch=z9hG4bK{uuid.uuid4().hex[:12]}",
+        f"Via: {via_value()}",
         f"From: <sip:{DEVICE_ID}@{DOMAIN}>;tag={TAG}",
         f"To: {to_hdr}",
         f"Call-ID: {call_id}",
         f"CSeq: {cseq} NOTIFY",
-        f"Contact: <sip:{DEVICE_ID}@{LOCAL_IP}:{LOCAL_PORT}>",
+        f"Contact: {contact_value()}",
         "Max-Forwards: 70",
         f"Event: {event}",
         f"Subscription-State: active;expires={remain}",
@@ -876,9 +1761,13 @@ def handle_request(msg, addr):
     start = msg["start"]
     h = msg["headers"]
     method = start.split(" ")[0] if start else ""
+    source = f"{addr[0]}:{addr[1]}" if addr else "?"
 
     if method == "MESSAGE":
         ctype = cmd_type_of(msg["body"])
+        # 入向命令留痕：平台查询没回应时可以确认请求是否真的到达设备
+        log(f"[SIP] 收到 {ctype or 'unknown'} MESSAGE from {source} "
+            f"({len(msg['body'])} 字节)")
         sn = sn_of(msg["body"])
         if ctype == "Catalog":
             on_catalog(sn)
@@ -904,12 +1793,29 @@ def handle_request(msg, addr):
         ip, port = media["ip"], media["port"]
         pt, ssrc, tcp = media["pt"], media["ssrc"], media["tcp"]
         playback = media["session"].lower() == "playback" or "s=playback" in sdp.lower()
+        pb_start = pb_end = None
+        if playback:
+            pb_start, pb_end = _parse_playback_range(media.get("url"))
+            if not pb_start:
+                pb_start, pb_end = _epoch_range(media.get("start"),
+                                                media.get("end"))
+            fmt = "%Y-%m-%d %H:%M:%S"
+            log("[SIP] 回放时间段 "
+                f"{pb_start.strftime(fmt) if pb_start else '未指定'} ~ "
+                f"{pb_end.strftime(fmt) if pb_end else '未指定'}")
         if TARGET_IP_OVERRIDE and ip != TARGET_IP_OVERRIDE:
             log(f"[SIP] SDP 收流地址 {ip} 改写为 {TARGET_IP_OVERRIDE}")
             ip = TARGET_IP_OVERRIDE
         label = "回放" if playback else "点播"
-        log(f"[SIP] INVITE {label} -> 目标 {ip}:{port} ({'TCP' if tcp else 'UDP'})")
+        channel = _channel_from_request(msg, media)
+        stream_path = _channel_stream_path(channel)
+        log(f"[SIP] INVITE {label} 通道 {channel} -> 目标 {ip}:{port} "
+            f"({'TCP' if tcp else 'UDP'})")
         if not ip or not port:
+            reply(addr, msg, 488, "Not Acceptable Here")
+            return
+        if not playback and not _media_ready():
+            log("[SIP] 媒体源不可用（RTSP/采集未运行），回 488")
             reply(addr, msg, 488, "Not Acceptable Here")
             return
         m_line = f"m=video {LOCAL_PORT} {'TCP/RTP/AVP' if tcp else 'RTP/AVP'} {pt}"
@@ -931,31 +1837,34 @@ def handle_request(msg, addr):
         answer = "\r\n".join(answer_lines) + "\r\n"
         reply(addr, msg, 200, "OK", answer, "application/sdp")
 
-        current_session.update({
-            "mode": "playback" if playback else "live",
-            "start": media["start"],
-            "end": media["end"],
-            "url": media["url"],
-            "started_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-            "target": f"{ip}:{port}",
-        })
-        _write_runtime("gb_playback.json",
-                       dict(current_session, active=True))
         start_stream(ip, port, pt, ssrc, tcp,
-                     mode="playback" if playback else "live")
+                     mode="playback" if playback else "live",
+                     start=pb_start, end=pb_end, path=stream_path,
+                     call_id=h.get("call-id", ""), channel=channel)
+
+    elif method == "CANCEL":
+        call_id = h.get("call-id", "")
+        stopped = stop_stream(call_id=call_id)
+        log(f"[SIP] CANCEL 取消点播（停止 {stopped} 路）")
+        reply(addr, msg)
 
     elif method == "ACK":
         log("[SIP] ACK")
 
     elif method == "BYE":
-        log("[SIP] BYE 停止推流")
-        stop_stream()
-        current_session.update({"mode": "idle", "start": None, "end": None,
-                                "url": "", "target": None})
-        _write_runtime("gb_playback.json", {
-            "active": False, "mode": "idle",
-            "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        })
+        call_id = h.get("call-id", "")
+        if call_id:
+            # 只认 Call-ID：同一通道重复点播时，旧 dialog 的 BYE 晚到，
+            # 按通道兜底会误停刚建立的新流
+            stopped = stop_stream(call_id=call_id)
+            if stopped:
+                log(f"[SIP] BYE 停止 {stopped} 路推流")
+            else:
+                log("[SIP] BYE 的 Call-ID 没有对应推流，忽略")
+        else:
+            channel = _channel_from_request(msg, {})
+            stopped = stop_stream(channel=channel)
+            log(f"[SIP] BYE 缺少 Call-ID，按通道 {channel} 停止 {stopped} 路推流")
         reply(addr, msg)
 
     elif method == "OPTIONS":
@@ -979,16 +1888,22 @@ def save_reg_state(ok, reason=""):
     _write_runtime("gb_state.json", {
         "registered": bool(ok),
         "server": f"{SERVER_IP}:{SERVER_PORT}",
+        "local_ip": LOCAL_IP,
+        "local_port": TRANSPORT.local_port() or LOCAL_PORT,
+        "transport": SIP_TRANSPORT,
         "device_id": DEVICE_ID,
+        "mode": "ipc" if IPC_MODE else "nvr",
+        "channel_index": IPC_INDEX,
         "at": time.time(),
-        "expires": REGISTER_EXPIRE,
+        "expires": register_expires,
         "reason": reason,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
     })
 
 
 def handle_response(msg):
-    global registered
+    global registered, register_expires
+    _txn_resolve(msg)
     start = msg["start"]
     m = re.match(r"SIP/2\.0\s+(\d+)", start)
     if not m:
@@ -1000,6 +1915,13 @@ def handle_response(msg):
     elif code == 200 and "REGISTER" in cseq:
         if not registered:
             log("[SIP] 注册成功，设备在线")
+        # 平台给出的有效期优先，和真实设备一致
+        try:
+            value = int(float(msg["headers"].get("expires", "") or 0))
+        except (TypeError, ValueError):
+            value = 0
+        if 60 <= value <= 86400:
+            register_expires = value
         registered = True
         save_reg_state(True)
     elif code >= 400:
@@ -1079,8 +2001,65 @@ def _control_conn(conn):
             log(f"[CTRL] 本地 {desc}")
             _control_reply(conn, {"ok": True, "result": desc,
                                   "state": PTZ.snapshot()})
+        elif cmd == "alarm":
+            ok, message = trigger_alarm(
+                str(payload.get("type") or "motion"),
+                payload.get("priority", 1),
+                str(payload.get("description") or ""),
+                str(payload.get("device_id") or ""))
+            log(f"[CTRL] 手动报警: {message}")
+            _control_reply(conn, {"ok": ok, "result": message,
+                                  "alarm": ALARM_STATE})
+        elif cmd == "alarm_config":
+            changes = {}
+            if "enabled" in payload:
+                ALARM_STATE["enabled"] = bool(payload["enabled"])
+                changes["enabled"] = ALARM_STATE["enabled"]
+            if "armed" in payload:
+                ALARM_STATE["armed"] = bool(payload["armed"])
+                changes["armed"] = ALARM_STATE["armed"]
+            if payload.get("profile"):
+                changes["profile"] = str(payload["profile"])
+            for key, limit in (("channels", 64), ("loop_interval", 3600)):
+                if key in payload:
+                    try:
+                        changes[key] = max(0, min(limit, int(payload[key])))
+                    except (TypeError, ValueError):
+                        pass
+            if changes:
+                _update_alarm_config(**changes)
+            save_alarm_state()
+            log(f"[CTRL] 报警配置 {changes}")
+            _control_reply(conn, {"ok": True, "alarm": ALARM_STATE,
+                                  "channels": channel_ids()})
+        elif cmd == "alarm_loop":
+            ALARM_LOOP["enabled"] = bool(payload.get("enabled"))
+            if payload.get("type"):
+                ALARM_LOOP["type"] = str(payload["type"])
+            if payload.get("priority") is not None:
+                try:
+                    ALARM_LOOP["priority"] = max(
+                        1, min(4, int(payload["priority"])))
+                except (TypeError, ValueError):
+                    pass
+            if payload.get("interval") is not None:
+                try:
+                    ALARM_LOOP["interval"] = max(
+                        5, min(3600, int(payload["interval"])))
+                except (TypeError, ValueError):
+                    pass
+            log(f"[CTRL] 循环报警 {'开启' if ALARM_LOOP['enabled'] else '停止'}"
+                f" 间隔 {ALARM_LOOP['interval']}s")
+            _control_reply(conn, {"ok": True, "loop": ALARM_LOOP})
+        elif cmd == "alarm_status":
+            _control_reply(conn, {
+                "ok": True, "alarm": ALARM_STATE, "loop": ALARM_LOOP,
+                "channels": channel_ids(),
+                "profile": ALARM_CFG.get("profile", "generic_ipc"),
+            })
         elif cmd == "status":
-            _control_reply(conn, {"ok": True, "state": PTZ.snapshot()})
+            _control_reply(conn, {"ok": True, "state": PTZ.snapshot(),
+                                  "alarm": ALARM_STATE})
         else:
             _control_reply(conn, {"ok": False, "error": f"unknown cmd {cmd}"})
 
@@ -1119,11 +2098,12 @@ def traffic_worker():
             snapshot = dict(TRAFFIC)
         tx = snapshot["tx_bytes"]
         rx = snapshot["rx_bytes"]
+        summary = _stream_summary()
         snapshot.update({
             "up_bps": max(0.0, (tx - last_tx) / dt),
             "down_bps": max(0.0, (rx - last_rx) / dt),
-            "mode": current_session.get("mode") or "idle",
-            "target": current_session.get("target") or "",
+            "mode": summary["mode"],
+            "target": summary["target"],
             "updated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         })
         last_tx, last_rx = tx, rx
@@ -1135,12 +2115,19 @@ def traffic_worker():
 # --------------------------------------------------------------------------
 
 def main():
+    global registered
     log("=" * 60)
     log(" GB28181 设备端模拟器")
     log(f" 平台     : {SERVER_IP}:{SERVER_PORT}  域 {DOMAIN}  服务ID {SERVER_ID}")
-    log(f" 设备 ID  : {DEVICE_ID}  本地 {LOCAL_IP}:{LOCAL_PORT}")
+    log(f" 设备 ID  : {DEVICE_ID}  本地 {LOCAL_IP}:{TRANSPORT.local_port() or LOCAL_PORT}")
     log(f" 通道 ID  : {CHANNEL_ID}")
     log(f" 媒体源   : {RTSP_URL}")
+    log(f" 信令传输 : {SIP_TRANSPORT.upper()}"
+        + ("（主动连接平台并保持长连接）" if SIP_TRANSPORT == "tcp"
+           else f"（本地端口 {LOCAL_PORT}）"))
+    log(f" 接入形态 : "
+        + (f"IPC 独立设备（第 {IPC_INDEX + 1} 路）" if IPC_MODE
+           else f"NVR 多通道（{channel_count()} 路）"))
     log(f" 协议版本 : GB/T 28181-{PROTOCOL_VERSION}  (X-GB-Ver {GB_VER})")
     log(f" 云台控制 : 平台 PTZCmd + 本地 127.0.0.1:{CONTROL_PORT}")
     log("=" * 60)
@@ -1148,24 +2135,26 @@ def main():
     threading.Thread(target=control_worker, daemon=True).start()
     threading.Thread(target=traffic_worker, daemon=True).start()
     save_reg_state(False, "starting")
+    save_alarm_state()
     send_register()
 
     last_keepalive = 0.0
     last_register = time.time()
     last_position = 0.0
+    last_alarm_loop = 0.0
+    tcp_seen = TRANSPORT.connected()
     while True:
         try:
-            data, addr = sock.recvfrom(65535)
-        except socket.timeout:
-            data = None
-            addr = None
+            data, addr = TRANSPORT.recv()
         except (ConnectionResetError, ConnectionAbortedError):
             # Windows 下对端端口不可达时 UDP socket 会收到 ICMP，不能因此退出
-            continue
+            data = None
+            addr = None
         except OSError as exc:
-            log(f"[SIP] socket 错误: {exc}，继续运行")
+            log(f"[SIP] 传输层错误: {exc}，继续运行")
             time.sleep(0.5)
-            continue
+            data = None
+            addr = None
 
         if data:
             _traffic_add(rx=len(data))
@@ -1175,18 +2164,56 @@ def main():
             if msg["start"].startswith("SIP/2.0"):
                 handle_response(msg)
             else:
-                handle_request(msg, addr)
+                method = msg["start"].split(" ")[0] if msg["start"] else "?"
+                now = time.time()
+                key = _request_key(msg)
+                cached = _seen_get(key, now)
+                if cached:
+                    # 同一事务的重发：只重发上次响应，不重复执行
+                    if cached["data"]:
+                        send_sip(cached["data"], addr)
+                    log(f"[SIP] {method} 重发，回缓存响应")
+                else:
+                    REPLY_DATA[0] = None
+                    try:
+                        handle_request(msg, addr)
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"[SIP] 处理 {method} 出错: {exc}")
+                        reply(addr, msg, 500, "Server Internal Error")
+                    _seen_put(key, REPLY_DATA[0], now)
 
         now = time.time()
+        txn_tick()
+        # TCP 断开时平台已经丢了设备状态，本地也要降级并尽快重连重注册
+        if SIP_TRANSPORT == "tcp" and not TRANSPORT.connected():
+            if registered:
+                registered = False
+                save_reg_state(False, "tcp disconnected")
+            if tcp_seen:
+                tcp_seen = False
+                last_register = 0.0
+                log("[SIP] TCP 已断开，准备重新注册")
+        elif SIP_TRANSPORT == "tcp":
+            tcp_seen = True
         if registered and now - last_keepalive >= HEARTBEAT:
             send_keepalive()
             last_keepalive = now
-        if now - last_register >= REGISTER_EXPIRE - 60:
+        # 未注册时 60 秒重试一次；已注册时按平台给的有效期提前刷新
+        interval = max(60, register_expires - 60) if registered else 60
+        if SIP_TRANSPORT == "tcp" and not TRANSPORT.connected():
+            # 平台还没起来或暂时不可达，短间隔重试，别等 60 秒
+            interval = 5
+        if now - last_register >= interval:
             send_register()
             last_register = now
         if now - last_position >= POSITION_INTERVAL:
             send_mobile_position()
             last_position = now
+        if (ALARM_LOOP["enabled"]
+                and now - last_alarm_loop >= ALARM_LOOP["interval"]):
+            trigger_alarm(ALARM_LOOP["type"], ALARM_LOOP["priority"],
+                          "", ALARM_LOOP.get("device_id", ""))
+            last_alarm_loop = now
 
 
 if __name__ == "__main__":
