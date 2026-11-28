@@ -63,17 +63,18 @@
 
 ## 界面
 
-<p align="center">
-  <a href="docs/images/overview.png"><img src="docs/images/overview.png" width="470" alt="概览：三协议状态与一键启停"></a>
-  <a href="docs/images/preview.png"><img src="docs/images/preview.png" width="470" alt="实时预览：1/2/4/6/9 分屏监控墙"></a>
-</p>
-<p align="center">
-  <a href="docs/images/capture.png"><img src="docs/images/capture.png" width="470" alt="采集配置：多通道混合源、独立通道 ID"></a>
-  <a href="docs/images/traffic.png"><img src="docs/images/traffic.png" width="470" alt="链路流量：按设备视角统计上下行"></a>
-</p>
-<p align="center">
-  <a href="docs/images/access.png"><img src="docs/images/access.png" width="470" alt="接入信息：RTSP / ONVIF / GB28181 地址一键复制"></a>
-</p>
+<table>
+  <tr>
+    <td width="33%" valign="top"><a href="docs/images/overview.png"><img src="docs/images/overview.png" alt="概览：三协议状态与一键启停"></a></td>
+    <td width="33%" valign="top"><a href="docs/images/preview.png"><img src="docs/images/preview.png" alt="实时预览：1/2/4/6/9 分屏监控墙"></a></td>
+    <td width="33%" valign="top"><a href="docs/images/capture.png"><img src="docs/images/capture.png" alt="采集配置：多通道混合源、独立通道 ID"></a></td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top"><a href="docs/images/traffic.png"><img src="docs/images/traffic.png" alt="链路流量：按设备视角统计上下行"></a></td>
+    <td width="33%" valign="top"><a href="docs/images/access.png"><img src="docs/images/access.png" alt="接入信息：RTSP / ONVIF / GB28181 地址一键复制"></a></td>
+    <td width="33%"></td>
+  </tr>
+</table>
 
 ## 架构
 
