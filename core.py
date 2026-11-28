@@ -418,8 +418,8 @@ def _guard_register(name, index, profile=None, pid=None, kind=None, path=""):
 
 
 def _stream_path(index):
-    """通道对应的 MediaMTX 路径：第一路 live，之后 live_2、live_3。"""
-    return "live" if index <= 0 else f"live_{index + 1}"
+    """通道对应的 MediaMTX 路径；复用通道跟随源通道。"""
+    return capture_paths(index)[0]
 
 
 def capture_health():
@@ -945,6 +945,14 @@ def _norm_channel(item, index):
     enc = str(item.get("encoder") or "").lower()
     if enc in ("auto", "cpu", "nvenc", "qsv", "amf", "mf"):
         out["encoder"] = enc
+    # 画面复用：只共享采集流，通道号 / 名称 / 厂商 / 位置等目录信息仍独立。
+    # 只允许指向排在前面的通道，天然避免互相引用和成环。
+    try:
+        reuse = int(item.get("reuse"))
+    except (TypeError, ValueError):
+        reuse = -1
+    if 0 <= reuse < index:
+        out["reuse"] = reuse
     return out
 
 
@@ -980,8 +988,25 @@ def capture_source():
     return source_channels()[0]
 
 
+def stream_index(index, channels=None):
+    """跟随画面复用链，返回真正采集的那一路索引。"""
+    channels = source_channels() if channels is None else channels
+    seen = set()
+    while 0 <= index < len(channels) and index not in seen:
+        seen.add(index)
+        reuse = channels[index].get("reuse")
+        if reuse is None or not 0 <= reuse < len(channels):
+            break
+        index = reuse
+    return index
+
+
 def capture_paths(index=0):
-    """每路一个 MediaMTX path；第一路沿用 live，保持既有配置兼容。"""
+    """每路一个 MediaMTX path；第一路沿用 live，保持既有配置兼容。
+
+    复用通道不单独推流，路径跟随被复用的通道。
+    """
+    index = stream_index(index)
     if index <= 0:
         return "live", "live_sub"
     return f"live_{index + 1}", f"live_sub_{index + 1}"
@@ -1883,13 +1908,32 @@ def _start_channel(name, index, ch, cfg):
 
 
 def start_capture():
-    """按通道启动采集：每路可有独立来源与参数。"""
+    """按通道启动采集：每路可有独立来源与参数，复用通道不重复编码。"""
     cfg = onvif_config()
     channels = source_channels()
     started = []
     errors = []
     for index, ch in enumerate(channels):
         name = _channel_name(index)
+        if ch.get("reuse") is not None:
+            # 复用通道只跟随源通道，不单独起 ffmpeg；目录元数据仍各管各的
+            src_index = stream_index(index, channels)
+            src_item = next((s for s in started
+                             if s["index"] == src_index + 1), None)
+            if not src_item:
+                errors.append(
+                    f"通道 {index + 1}：复用的通道 {src_index + 1} 未启动")
+                continue
+            item = dict(src_item)
+            item.update({
+                "index": index + 1,
+                "reuse": src_index + 1,
+                "pid": 0,
+            })
+            started.append(item)
+            log(f"[capture] 通道 {index + 1} 复用通道 {src_index + 1} 的画面，"
+                "不单独编码")
+            continue
         try:
             proc, profile, cam, mic = _start_channel(name, index, ch, cfg)
         except Exception as exc:  # noqa: BLE001

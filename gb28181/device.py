@@ -327,6 +327,33 @@ def _channel_from_request(msg, media):
     return ids[0]
 
 
+def _capture_reuse(index):
+    """采集侧画面复用链：返回该通道真正使用的采集索引。
+
+    复用只影响取哪一路流，通道号、名称、厂商、型号、位置仍按本通道的
+    目录项上报，平台侧看到的是两类独立通道。
+    """
+    try:
+        with open(os.path.join(paths.CONFIG_DIR, "onvif.json"),
+                  "r", encoding="utf-8-sig") as f:
+            channels = ((json.load(f) or {}).get("source") or {}).get("channels")
+    except (OSError, ValueError):
+        return index
+    if not isinstance(channels, list):
+        return index
+    seen = set()
+    while 0 <= index < len(channels) and index not in seen:
+        seen.add(index)
+        try:
+            reuse = int((channels[index] or {}).get("reuse"))
+        except (TypeError, ValueError):
+            break
+        if not 0 <= reuse < len(channels):
+            break
+        index = reuse
+    return index
+
+
 def _channel_stream_path(channel_id):
     """通道对应的 MediaMTX 路径；第一路沿用 live。
 
@@ -341,6 +368,7 @@ def _channel_stream_path(channel_id):
             index = ids.index(channel_id)
         except ValueError:
             index = 0
+    index = _capture_reuse(index)
     return "live" if index <= 0 else f"live_{index + 1}"
 
 

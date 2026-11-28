@@ -3447,29 +3447,37 @@ class App:
         row.pack(fill="x", pady=(S(4), S(0)))
         tk.Label(row, text=str(index + 1), bg=CARD, fg=MUTED, width=2,
                  font=(FONT, 8, "bold"), anchor="w").pack(side="left")
-        SelectBox(
-            row, ch["type"],
-            [("摄像头", "camera"), ("图片", "image"), ("视频", "video")],
-            width=5, font_size=8,
-            command=lambda v, i=index: self._apply_channel_type(i, v)
-        ).pack(side="left")
-
-        if ch["type"] == "camera":
-            SelectBox(
-                row, str(cfg.get("camera") or "auto"),
-                self._device_options("camera"), width=22, font_size=8,
-                command=lambda v, i=index: self._apply_channel_device(i, v)
-            ).pack(side="left", padx=(S(6), S(0)))
+        reuse = ch.get("reuse")
+        if reuse is not None:
+            # 复用通道只共享画面，不再渲染来源与编码控件
+            tk.Label(row, text=f"画面复用通道 {reuse + 1}", bg=CARD, fg=TEXT,
+                     font=(FONT, 8), anchor="w").pack(side="left")
+            tk.Label(row, text="不单独编码", bg=CARD, fg=MUTED,
+                     font=(FONT, 7)).pack(side="left", padx=(S(6), S(0)))
         else:
-            name = os.path.basename(ch["path"]) or "内置默认画面"
-            tk.Label(row, text=self._short_name(name, 24), bg="#f7f8fa",
-                     fg=TEXT, font=(MONO, 8), anchor="w", padx=S(6),
-                     highlightthickness=1, highlightbackground=LINE).pack(
-                side="left", fill="x", expand=True, padx=(S(6), S(6)))
-            FlatButton(
-                row, "更换", kind="secondary", padx=8, pady=1, font_size=8,
-                command=lambda i=index, k=ch["type"]:
-                    self._pick_source_file(i, k)).pack(side="left")
+            SelectBox(
+                row, ch["type"],
+                [("摄像头", "camera"), ("图片", "image"), ("视频", "video")],
+                width=5, font_size=8,
+                command=lambda v, i=index: self._apply_channel_type(i, v)
+            ).pack(side="left")
+
+            if ch["type"] == "camera":
+                SelectBox(
+                    row, str(cfg.get("camera") or "auto"),
+                    self._device_options("camera"), width=22, font_size=8,
+                    command=lambda v, i=index: self._apply_channel_device(i, v)
+                ).pack(side="left", padx=(S(6), S(0)))
+            else:
+                name = os.path.basename(ch["path"]) or "内置默认画面"
+                tk.Label(row, text=self._short_name(name, 24), bg="#f7f8fa",
+                         fg=TEXT, font=(MONO, 8), anchor="w", padx=S(6),
+                         highlightthickness=1, highlightbackground=LINE).pack(
+                    side="left", fill="x", expand=True, padx=(S(6), S(6)))
+                FlatButton(
+                    row, "更换", kind="secondary", padx=8, pady=1, font_size=8,
+                    command=lambda i=index, k=ch["type"]:
+                        self._pick_source_file(i, k)).pack(side="left")
 
         if total > 1:
             FlatButton(
@@ -3477,41 +3485,57 @@ class App:
                 command=lambda i=index: self._remove_channel(i)).pack(
                 side="right", padx=(S(4), S(0)))
 
+        # 画面复用：只能复用排在前面的通道，避免互相引用
+        if total > 1 and index > 0:
+            options = [("独立画面", "")]
+            for src in range(index):
+                options.append((f"复用通道 {src + 1}", str(src)))
+            SelectBox(
+                row, "" if reuse is None else str(reuse), options,
+                width=10, font_size=8,
+                command=lambda v, i=index:
+                    self._apply_channel_reuse(i, v)).pack(
+                side="right", padx=(S(4), S(0)))
+
         meta = tk.Frame(self.chan_list, bg=CARD)
         meta.pack(fill="x", padx=(S(26), S(0)), pady=(S(2), S(0)))
-        current_res = ""
-        if ch.get("width") and ch.get("height"):
-            current_res = f"{ch['width']}x{ch['height']}"
-        tk.Label(meta, text="分辨率", bg=CARD, fg=MUTED,
-                 font=(FONT, 7)).pack(side="left", padx=(S(0), S(3)))
-        self._param_select(
-            meta, self._res_options(current_res), current_res,
-            lambda v, i=index: self._apply_channel_res(i, v))
-        tk.Label(meta, text="帧率", bg=CARD, fg=MUTED,
-                 font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
-        self._param_select(
-            meta, self._num_options(self.FPS_PRESETS, ch.get("fps"), "fps"),
-            str(ch.get("fps") or ""),
-            lambda v, i=index: self._apply_channel(
-                i, {"fps": self._num(v)}, "通道参数已更新"))
-        tk.Label(meta, text="码率", bg=CARD, fg=MUTED,
-                 font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
-        self._param_select(
-            meta, self._num_options(self.BITRATE_PRESETS, ch.get("bitrate"), "k"),
-            str(ch.get("bitrate") or ""),
-            lambda v, i=index: self._apply_channel(
-                i, {"bitrate": self._num(v)}, "通道参数已更新"))
-        if ch["type"] == "video":
+        if reuse is not None:
+            tk.Label(meta, text=f"分辨率 / 帧率 / 码率跟随通道 {reuse + 1}",
+                     bg=CARD, fg=MUTED, font=(FONT, 7)).pack(side="left")
+        else:
+            current_res = ""
+            if ch.get("width") and ch.get("height"):
+                current_res = f"{ch['width']}x{ch['height']}"
+            tk.Label(meta, text="分辨率", bg=CARD, fg=MUTED,
+                     font=(FONT, 7)).pack(side="left", padx=(S(0), S(3)))
             self._param_select(
-                meta, [("循环", "true"), ("单次", "false")],
-                "true" if ch.get("loop", True) else "false",
-                lambda v, i=index: self._apply_channel(
-                    i, {"loop": v == "true"}, "通道参数已更新"))
+                meta, self._res_options(current_res), current_res,
+                lambda v, i=index: self._apply_channel_res(i, v))
+            tk.Label(meta, text="帧率", bg=CARD, fg=MUTED,
+                     font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
             self._param_select(
-                meta, [("保留声音", "true"), ("静音", "false")],
-                "true" if ch.get("audio") else "false",
+                meta, self._num_options(self.FPS_PRESETS, ch.get("fps"), "fps"),
+                str(ch.get("fps") or ""),
                 lambda v, i=index: self._apply_channel(
-                    i, {"audio": v == "true"}, "通道参数已更新"))
+                    i, {"fps": self._num(v)}, "通道参数已更新"))
+            tk.Label(meta, text="码率", bg=CARD, fg=MUTED,
+                     font=(FONT, 7)).pack(side="left", padx=(S(4), S(3)))
+            self._param_select(
+                meta, self._num_options(self.BITRATE_PRESETS, ch.get("bitrate"), "k"),
+                str(ch.get("bitrate") or ""),
+                lambda v, i=index: self._apply_channel(
+                    i, {"bitrate": self._num(v)}, "通道参数已更新"))
+            if ch["type"] == "video":
+                self._param_select(
+                    meta, [("循环", "true"), ("单次", "false")],
+                    "true" if ch.get("loop", True) else "false",
+                    lambda v, i=index: self._apply_channel(
+                        i, {"loop": v == "true"}, "通道参数已更新"))
+                self._param_select(
+                    meta, [("保留声音", "true"), ("静音", "false")],
+                    "true" if ch.get("audio") else "false",
+                    lambda v, i=index: self._apply_channel(
+                        i, {"audio": v == "true"}, "通道参数已更新"))
         self._render_channel_id_row(index)
         if index + 1 < total:
             tk.Frame(self.chan_list, bg=LINE, height=S(1)).pack(
@@ -3682,9 +3706,10 @@ class App:
         if not 0 <= index < len(channels):
             return
         current = channels[index]
-        # 0 表示「跟随全局」：把该字段从通道里删掉，而不是写 0
+        # 0 表示「跟随全局」，None 表示删除该字段（如取消画面复用）
         drop = [key for key, value in patch.items()
-                if value == 0 and key in ("width", "height", "fps", "bitrate")]
+                if value is None or (value == 0 and key in
+                                     ("width", "height", "fps", "bitrate"))]
         apply = {key: value for key, value in patch.items()
                  if key not in drop}
         changed = {key: value for key, value in apply.items()
@@ -3700,6 +3725,26 @@ class App:
             return
         self._render_capture_panel()
         self._restart_capture()
+
+    def _apply_channel_reuse(self, index, value):
+        """设置或取消画面复用：只共享采集流，目录信息不受影响。"""
+        try:
+            reuse = int(value)
+        except (TypeError, ValueError):
+            reuse = None
+        if reuse is not None and not 0 <= reuse < index:
+            reuse = None
+        channels = core.source_channels()
+        if not 0 <= index < len(channels):
+            return
+        if channels[index].get("reuse") == reuse:
+            return
+        if reuse is None:
+            self._apply_channel(index, {"reuse": None}, "通道已改为独立画面")
+        else:
+            self._apply_channel(
+                index, {"reuse": reuse},
+                f"通道 {index + 1} 复用通道 {reuse + 1} 的画面")
 
     def _apply_channel_type(self, index, kind):
         channels = core.source_channels()
@@ -3809,6 +3854,18 @@ class App:
         if len(channels) <= 1 or not 0 <= index < len(channels):
             return
         channels.pop(index)
+        # 删除后重排复用关系：指向被删通道的回到独立画面，
+        # 指向后面通道的前移一位
+        for i, ch in enumerate(channels):
+            reuse = ch.get("reuse")
+            if reuse is None:
+                continue
+            if reuse == index:
+                ch.pop("reuse", None)
+            elif reuse > index:
+                ch["reuse"] = reuse - 1
+            if ch.get("reuse") is not None and not 0 <= ch["reuse"] < i:
+                ch.pop("reuse", None)
         cfg["source"] = {"channels": channels}
         if not self._save_capture_config(cfg, "通道已删除"):
             return
@@ -3920,10 +3977,15 @@ class App:
                 self.capture_summary_label.config(text="采集：尚未启动")
             return
 
-        cam = [c for c in channels if c.get("type") == "camera"]
-        img = sum(1 for c in channels if c.get("type") == "image")
-        vid = sum(1 for c in channels if c.get("type") == "video")
-        parts = [f"{len(channels)} 路"]
+        total = len(channels)
+        reused = [c for c in channels if c.get("reuse")]
+        own = [c for c in channels if not c.get("reuse")]
+        cam = [c for c in own if c.get("type") == "camera"]
+        img = sum(1 for c in own if c.get("type") == "image")
+        vid = sum(1 for c in own if c.get("type") == "video")
+        parts = [f"{total} 路"]
+        if reused:
+            parts.append(f"其中 {len(reused)} 路复用画面")
         if cam:
             name = cam[0].get("camera") or ""
             parts.append(f"摄像头 {self._short_name(name, 20)}" if name

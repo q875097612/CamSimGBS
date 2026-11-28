@@ -252,9 +252,27 @@ def channel_profiles():
     if not entries:
         entries = [src]
 
+    def _source_index(index):
+        """跟随画面复用链，返回真正采集的那一路。"""
+        seen = set()
+        while 0 <= index < len(entries) and index not in seen:
+            seen.add(index)
+            try:
+                reuse = int((entries[index] or {}).get("reuse"))
+            except (TypeError, ValueError):
+                break
+            if not 0 <= reuse < len(entries):
+                break
+            index = reuse
+        return index
+
     profiles = []
     for index, entry in enumerate(entries):
         n = index + 1
+        src = _source_index(index)
+        # 复用通道只共享画面：Profile、通道名和 VideoSource 仍是自己的，
+        # 编码参数和取流路径跟随源通道。
+        media = entries[src] or {}
         if index == 0:
             tokens = {
                 "profile": PROFILE_TOKEN, "sub": PROFILE_SUB_TOKEN,
@@ -273,15 +291,18 @@ def channel_profiles():
                 "name": f"Channel {n}", "name_sub": f"Channel {n} Sub",
                 "path": f"live_{n}", "path_sub": f"live_sub_{n}",
             }
-        codec = str(entry.get("codec") or CODEC).lower()
+        tokens["path"] = "live" if src == 0 else f"live_{src + 1}"
+        tokens["path_sub"] = ("live_sub" if src == 0
+                              else f"live_sub_{src + 1}")
+        codec = str(media.get("codec") or CODEC).lower()
         if codec not in ("h264", "h265"):
             codec = CODEC
         tokens.update({
             "index": index,
-            "width": int(entry.get("width") or WIDTH),
-            "height": int(entry.get("height") or HEIGHT),
-            "fps": int(entry.get("fps") or FPS),
-            "bitrate": int(entry.get("bitrate") or BITRATE),
+            "width": int(media.get("width") or WIDTH),
+            "height": int(media.get("height") or HEIGHT),
+            "fps": int(media.get("fps") or FPS),
+            "bitrate": int(media.get("bitrate") or BITRATE),
             "codec": codec,
         })
         profiles.append(tokens)
