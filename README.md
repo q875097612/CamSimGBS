@@ -1,5 +1,20 @@
 # CamSimGBS
 
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.2.6-2f81f7?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/license-MIT-3fb950?style=flat-square" alt="license">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-6e7681?style=flat-square" alt="platform">
+  <img src="https://img.shields.io/badge/GB%2FT%2028181-2016%20%2F%202022-6e7681?style=flat-square" alt="gb28181">
+</p>
+
+<p align="center">
+  <a href="https://github.com/q875097612/CamSimGBS/releases/latest"><b>下载</b></a> ·
+  <a href="#功能特性">功能特性</a> ·
+  <a href="#界面">界面</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#许可证">许可证</a>
+</p>
+
 把一只普通 USB 摄像头（或一张图片、一段视频）模拟成标准安防设备，同时对外提供 **RTSP / ONVIF / GB28181** 三种接入方式。一次采集、三协议共用，用于和上级汇聚平台、NVR、国标平台做联调，不需要真实摄像机。
 
 ## 功能特性
@@ -542,3 +557,16 @@ OBS、微信、浏览器会议等可能独占摄像头。先关闭，或改用 `
 
 - `device.id`、`password`、`server.domain` 三者必须与平台一致。
 - 有的平台要求 `local_port` 固定并放行 UDP。
+
+## 许可证
+
+本项目以 [MIT License](LICENSE) 开源发布，可自由用于商业项目，修改、分发不受限制，保留版权声明即可。
+
+第三方组件：
+
+| 组件 | 许可证 |
+|---|---|
+| [MediaMTX](https://github.com/bluenviron/mediamtx) | MIT |
+| FFmpeg | LGPL 2.1+ / GPL（以所用发行版为准） |
+
+参与贡献前请阅读 [贡献指南](CONTRIBUTING.md) 与 [行为准则](CODE_OF_CONDUCT.md)；安全问题请按 [安全策略](SECURITY.md) 私下报告。
