@@ -1,0 +1,25 @@
+###############################################
+# USB Camera Simulator - MediaMTX
+# 只启用 RTSP，作为三种协议的公共媒体底座
+###############################################
+
+logLevel: info
+logDestinations: [stdout]
+
+api: true
+apiAddress: :9997
+
+rtsp: true
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+
+paths:
+  live:
+  live_sub:
+  # 多路模拟摄像头按通道创建 live_2 / live_3 …，这里允许动态路径
+  all_others:

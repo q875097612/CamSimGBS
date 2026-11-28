@@ -191,9 +191,9 @@ if (Test-Path $backupConfig) {
     Remove-Item -Recurse -Force $backupConfig
     Write-Host "  已保留原有配置"
 } else {
-    Copy-Item (Join-Path $root "config\*.json") $releaseConfig -Force
+    # 只带默认配置，避免把本机测试配置（图片路径、平台 IP、密码）打进发布包
+    Copy-Item (Join-Path $root "config\defaults\*") $releaseConfig -Force
 }
-Copy-Item (Join-Path $root "config\mediamtx.yml") $releaseConfig -Force
 
 New-Item -ItemType Directory -Force -Path (Join-Path $release "logs") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $release "runtime") | Out-Null

@@ -1,0 +1,54 @@
+{
+  "device": {
+    "name": "USB Camera",
+    "manufacturer": "USB",
+    "model": "USB-CAM-1080P",
+    "firmware": "1.0.0",
+    "serial": "USB-CAM-0001",
+    "hardware_id": "1"
+  },
+  "http_port": 8000,
+  "public_host": "",
+  "rtsp_url": "auto",
+  "width": 1280,
+  "height": 720,
+  "fps": 25,
+  "bitrate": 3000,
+  "camera": "auto",
+  "microphone": "auto",
+  "source": {
+    "channels": [
+      {
+        "type": "camera",
+        "path": "",
+        "loop": true,
+        "audio": false
+      }
+    ]
+  },
+  "codec": "h264",
+  "audio": {
+    "enabled": true,
+    "sample_rate": 44100,
+    "bitrate": 64
+  },
+  "auth": {
+    "enabled": true,
+    "username": "admin",
+    "password": "admin123",
+    "require": false
+  },
+  "sub_stream": {
+    "enabled": false,
+    "width": 640,
+    "height": 360,
+    "fps": 15,
+    "bitrate": 800
+  },
+  "rtsp_auth": {
+    "enabled": false,
+    "username": "admin",
+    "password": "admin123"
+  },
+  "encoder": "auto"
+}

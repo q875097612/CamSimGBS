@@ -39,6 +39,11 @@ paths.ensure_config()
 # pythonw 下启动子进程时禁止弹控制台窗口
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+# 静态图源预缩放缓存：2848x1600 的 PNG 每帧解码 + swscale 能吃掉一个多核，
+# 先转成目标尺寸的 JPEG 再喂给采集 ffmpeg，CPU 可降到原来的十分之一。
+IMAGE_CACHE_DIR = os.path.join(RUNTIME_DIR, "source_cache")
+IMAGE_CACHE_VERSION = 2
+
 PROCS = {}
 PROCS_LOCK = threading.Lock()
 
@@ -283,13 +288,13 @@ def kill_port(port, proto="TCP"):
         kill_pid(pid)
 
 
-def _ffmpeg_capture_pids():
-    """只找采集推流用的 ffmpeg，不碰预览流和其他项目的 ffmpeg。"""
+def _capture_ffmpeg_processes():
+    """推本机 8554 采集流的 ffmpeg：[(pid, 可执行文件路径)]。"""
     ps = (
         "Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe'\" | "
         "Where-Object { $_.CommandLine -match '8554/live' -and "
         "$_.CommandLine -match '-f rtsp' } | "
-        "ForEach-Object { $_.ProcessId }"
+        "Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress"
     )
     try:
         out = subprocess.run(
@@ -299,7 +304,51 @@ def _ffmpeg_capture_pids():
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    return [int(x) for x in re.findall(r"\d+", out)]
+    out = (out or "").strip()
+    if not out:
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    found = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = int(item.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid:
+            found.append((pid, str(item.get("ExecutablePath") or "")))
+    return found
+
+
+def _under_dir(path, root):
+    if not path or not root:
+        return False
+    path = os.path.normcase(os.path.abspath(path))
+    root = os.path.normcase(os.path.abspath(root))
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _ffmpeg_capture_pids(foreign=False):
+    """只找采集推流用的 ffmpeg。
+
+    默认只认本安装目录的进程：同时放着旧版本时，新版本不能把旧版残留
+    当成自己的采集来接管，否则一直跑的是旧进程。foreign=True 反过来，
+    用于启动前清理其他安装目录抢占同一路流的残留。
+    """
+    bundled = os.path.join(BIN_DIR, "ffmpeg")
+    own_only = os.path.isdir(bundled)
+    pids = []
+    for pid, exe in _capture_ffmpeg_processes():
+        mine = (not own_only) or _under_dir(exe, bundled)
+        if mine != bool(foreign):
+            pids.append(pid)
+    return pids
 
 
 def ffmpeg_capture_running():
@@ -309,6 +358,16 @@ def ffmpeg_capture_running():
 def kill_ffmpeg_capture():
     for pid in _ffmpeg_capture_pids():
         kill_pid(pid)
+
+
+def kill_foreign_capture():
+    """清掉其他安装目录残留的采集 ffmpeg（切版本后旧进程没退干净）。"""
+    pids = _ffmpeg_capture_pids(foreign=True)
+    for pid in pids:
+        kill_pid(pid)
+    if pids:
+        log(f"[capture] 清理其他安装目录残留的采集进程 {len(pids)} 个")
+    return pids
 
 
 # --------------------------------------------------------------------------
@@ -586,16 +645,22 @@ def stop_capture_supervisor():
 def adopt_capture():
     """接管上次残留的采集，重新登记守护与状态。
 
-    旧状态里没有 PID 时无法跨进程判断存活，只能重新拉起一次；
-    有 PID 就直接登记，不再打断正在跑的采集。
+    capture.json 里带安装目录：不同版本的残留进程不能接管，否则新版
+    会以为采集正常、一直跑旧代码。旧格式（没有 install）也按重新启动处理。
     """
     if not tcp_open(8554):
         return False
     with _CAP_LOCK:
         if _CAP_SPEC:
             return False
-    channels = (read_runtime("capture.json") or {}).get("channels") or []
+    data = read_runtime("capture.json") or {}
+    channels = data.get("channels") or []
     if not channels:
+        return False
+    install = str(data.get("install") or "")
+    if os.path.normcase(os.path.abspath(install or ".")) != os.path.normcase(
+            os.path.abspath(ROOT)):
+        log("[capture] 采集状态不属于当前安装目录，重新启动采集")
         return False
     if not all(channel.get("pid") for channel in channels):
         log("[capture] 采集状态缺少 PID，重新启动采集")
@@ -928,13 +993,86 @@ def _fit_filter(width, height):
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
 
 
-def _virtual_input_args(src, cfg):
+def image_cache_key(path, width, height):
+    """源图 + 目标尺寸 + 修改时间决定缓存文件，源图不变就一直复用。"""
+    try:
+        st = os.stat(path)
+        stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        stamp = "0:0"
+    raw = "|".join(str(x) for x in (
+        IMAGE_CACHE_VERSION, os.path.abspath(path), stamp, width, height))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def prescaled_image(src, width, height):
+    """把静态图源一次性缩放到目标尺寸并缓存成 JPEG。
+
+    采集 ffmpeg 用 -loop 1 读图时每一帧都要重新解码原图再走软件缩放，
+    图越大越费 CPU；换成同尺寸 JPEG 后基本只剩读取和解码的开销。
+    失败时返回 None，调用方回退原图，不能因为加速让采集起不来。
+    """
+    if src.get("type") != "image":
+        return None
+    path = src.get("path") or ""
+    if not path or not os.path.isfile(path):
+        return None
+    width, height = int(width), int(height)
+    target = os.path.join(IMAGE_CACHE_DIR,
+                          image_cache_key(path, width, height) + ".jpg")
+    if os.path.isfile(target) and os.path.getsize(target) > 0:
+        return target
+    tmp = f"{target}.{os.getpid()}.tmp.jpg"
+    try:
+        os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
+        cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
+               "-i", path, "-frames:v", "1",
+               "-vf", _fit_filter(width, height),
+               "-q:v", "3", "-pix_fmt", "yuvj420p", "-f", "mjpeg", tmp]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60,
+                       creationflags=CREATE_NO_WINDOW)
+        if os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, target)
+            _prune_image_cache()
+            return target
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+    return None
+
+
+def _prune_image_cache(keep=64):
+    """换图或换分辨率会留下旧缓存，只保留最近用到的若干份。"""
+    try:
+        items = []
+        for name in os.listdir(IMAGE_CACHE_DIR):
+            if not name.endswith(".jpg"):
+                continue
+            path = os.path.join(IMAGE_CACHE_DIR, name)
+            items.append((os.path.getmtime(path), path))
+    except OSError:
+        return
+    for _, path in sorted(items, reverse=True)[keep:]:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _virtual_input_args(src, cfg, prescaled=None):
     fps = int(cfg.get("fps", 30))
     path = src["path"]
     if not os.path.isfile(path):
         raise RuntimeError(f"模拟源文件不存在：{path}")
     if src["type"] == "image":
-        return ["-re", "-loop", "1", "-framerate", str(fps), "-i", path]
+        return ["-re", "-loop", "1", "-framerate", str(fps),
+                "-i", prescaled or path]
     args = []
     if src["loop"]:
         args += ["-stream_loop", "-1"]
@@ -1188,8 +1326,12 @@ def ffmpeg_cmd(profile=None, index=0, device=None):
                      and bool(profile.get("audio", True)))
 
     cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "warning"]
+    main_w = int(cfg.get("width", 1920))
+    main_h = int(cfg.get("height", 1080))
+    # 静态图源优先用预缩放缓存，省掉每帧解码大图和软件缩放
+    prescaled = prescaled_image(src, main_w, main_h) if virtual else None
     if virtual:
-        cmd += _virtual_input_args(src, cfg)
+        cmd += _virtual_input_args(src, cfg, prescaled)
     else:
         cmd += ["-f", "dshow", "-thread_queue_size", "512",
                 "-rtbufsize", "256M"]
@@ -1215,8 +1357,11 @@ def ffmpeg_cmd(profile=None, index=0, device=None):
     # 主码流
     cmd += maps
     if virtual:
-        cmd += ["-vf", _fit_filter(int(cfg.get("width", 1920)),
-                                  int(cfg.get("height", 1080)))]
+        if prescaled:
+            # 缓存图是 JPEG（full range），不做 range 转换画面会整体偏亮
+            cmd += ["-vf", "scale=in_range=pc:out_range=tv"]
+        else:
+            cmd += ["-vf", _fit_filter(main_w, main_h)]
         cmd += ["-r", str(fps)]
     cmd += _video_args(fps, bitrate, codec, encoder)
     if use_audio:
@@ -1228,7 +1373,11 @@ def ffmpeg_cmd(profile=None, index=0, device=None):
     if sub_on:
         cmd += maps
         if virtual:
-            cmd += ["-vf", _fit_filter(sw, sh)]
+            if prescaled:
+                cmd += ["-vf",
+                        f"scale={sw}:{sh}:in_range=pc:out_range=tv"]
+            else:
+                cmd += ["-vf", _fit_filter(sw, sh)]
         else:
             cmd += ["-vf", f"scale={sw}:{sh}"]
         cmd += ["-r", str(sfps)]
@@ -1635,7 +1784,19 @@ def write_mediamtx_config():
 
 def ensure_mediamtx():
     if tcp_open(8554):
-        return
+        owner = pids_on_port(8554)
+        exe_dir = os.path.join(BIN_DIR, "mediamtx")
+        exe = pid_exe(owner[0]) if owner else ""
+        # 其他安装目录的 mediamtx 会一直占着 8554，退出后也没人清理
+        if (exe and os.path.isdir(exe_dir)
+                and os.path.basename(exe).lower() == "mediamtx.exe"
+                and not _under_dir(exe, exe_dir)):
+            log(f"[rtsp] 8554 被其他安装的 mediamtx 占用，接管并重启：{exe}")
+            for pid in owner:
+                kill_pid(pid)
+            time.sleep(0.5)
+        else:
+            return
     exe = os.path.join(BIN_DIR, "mediamtx", "mediamtx.exe")
     if not os.path.exists(exe):
         raise FileNotFoundError(f"缺少 {exe}")
@@ -1764,6 +1925,7 @@ def start_capture():
 
     first = started[0]
     write_runtime("capture.json", {
+        "install": ROOT,
         "source": first["type"],
         "path": first["path"],
         "count": len(started),
@@ -1850,6 +2012,8 @@ def start_service(name):
     if name == "rtsp":
         reset_capture_guard()
         mark_capture_stopping(False)
+        # 旧版本残留的采集进程会抢同一路 stream，先清掉再判断是否在跑
+        kill_foreign_capture()
         ensure_mediamtx()
         if not ffmpeg_capture_running():
             start_capture()

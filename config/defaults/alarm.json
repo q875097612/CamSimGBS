@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "armed": true,
+  "profile": "generic_ipc",
+  "channels": 0,
+  "loop_interval": 30
+}

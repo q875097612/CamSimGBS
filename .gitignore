@@ -3,6 +3,10 @@ logs/
 runtime/
 *.log
 
+# 本机配置（首次运行从 config/defaults/ 复制）
+config/*.json
+config/mediamtx.yml
+
 # 二进制依赖，体积大，按 README 自行准备
 bin/easygbd/
 bin/mediamtx/

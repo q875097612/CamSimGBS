@@ -55,10 +55,17 @@ def ffmpeg_exe():
 
 
 def ensure_config():
-    """首次运行把随包默认配置复制到 exe 旁边，之后用户改的就是这份。"""
-    if os.path.isdir(CONFIG_DIR) and os.listdir(CONFIG_DIR):
-        return CONFIG_DIR
-    source = os.path.join(RES_DIR, "config")
+    """首次运行把默认配置复制到 exe 旁边，之后用户改的就是这份。
+
+    默认配置放在 config/defaults/（随仓库分发、不含本机测试数据），
+    复制出来的 config/*.json 属于运行时数据，不提交到版本库。
+    """
+    # config/ 下只有 defaults 子目录不算已初始化
+    if os.path.isdir(CONFIG_DIR):
+        if any(os.path.isfile(os.path.join(CONFIG_DIR, name))
+               for name in os.listdir(CONFIG_DIR)):
+            return CONFIG_DIR
+    source = os.path.join(RES_DIR, "config", "defaults")
     if os.path.abspath(source) == os.path.abspath(CONFIG_DIR):
         return CONFIG_DIR
     if not os.path.isdir(source):

@@ -28,9 +28,10 @@ usb-camera-sim/
 │  ├─ mediamtx/            MediaMTX v1.21.4（RTSP 服务）
 │  └─ easygbd/             EasyGBD 官方包（备用方案，未启用）
 ├─ config/
-│  ├─ mediamtx.yml         RTSP 服务配置
-│  ├─ onvif.json           ONVIF 设备参数
-│  └─ gb28181.json         GB28181 平台参数（需填写）
+│  └─ defaults/            默认配置模板（随仓库分发，不含本机测试数据）
+│     ├─ mediamtx.yml      RTSP 服务配置
+│     ├─ onvif.json        ONVIF 设备参数
+│     └─ gb28181.json      GB28181 平台参数（需填写）
 ├─ onvif/onvif_server.py   ONVIF Profile S 设备端（含 PTZ）
 ├─ gb28181/
 │  ├─ device.py            GB28181 设备端（SIP + PS/RTP + 回放 + DeviceControl）
@@ -339,6 +340,10 @@ GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像�
 | N | `rtsp://<IP>:8554/live_N` | `live_sub_N` |
 
 - GB28181 目录通道数跟随采集路数，平台可分别点播每一路；点播按 INVITE 里的通道号路由到对应流。
+- 每个通道可以在通道行里单独填「国标通道 ID」（20 位数字），留空则按 GB28181 页「通道 ID」的末四位递增：
+  - 单独设置的值写入 `gb28181.json` 的 `channel.items[i].id`，只影响该通道，不动基础通道号；
+  - 回车或点开别处即保存，改动后国标服务会自动重启，平台需要重新查询目录；
+  - 格式不对会提示并还原，不会写入无效 ID。
 - ONVIF 每路暴露一个主码流 Profile 和一个子码流 Profile：
 
 | 通道 | 主 Profile | 子 Profile |
@@ -373,6 +378,17 @@ GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像�
 - 探测结果缓存在 `runtime/encoder.json`，换显卡后删掉该文件即可重新探测。
 - 采集日志会写实际生效的编码器，例如 `encoder=h264_amf`。
 - 本机实测（2 路 1080p30，12 逻辑核）：`libx264` 约 23% CPU，AMD AMF 约 6%。
+
+### 图片源预缩放缓存
+
+图片源用 `-loop 1` 播放时，ffmpeg 每一帧都会重新解码原图再做软件缩放：一张 2848x1600 的 PNG
+在 720p25 下要吃掉约 1.7 个核，4 路就能把 12 线程的机器压到 80%。所以程序启动通道前会先把
+图片一次性缩放到目标分辨率、存成 JPEG 放在 `runtime/source_cache/`，采集时直接读这份缓存：
+
+- 缓存按「源图路径 + 修改时间 + 目标分辨率」命名，换图或改分辨率会自动重建，旧文件最多保留 64 份。
+- 同一条采集命令实测从约 1.75 核降到 0.10 核（编码器仍是 `h264_nvenc`）。
+- 缓存生成失败（图损坏、ffmpeg 不可用）会回退到原图，行为与之前一致，不影响启动。
+- 预览、快照、录像、国标推流都走同一条媒体链路，自动受益。
 
 ### 实时预览（监控墙）
 
@@ -433,10 +449,13 @@ release\CamSimGBS-0.1.0\
 ├─ bin\
 │  ├─ mediamtx\           RTSP 服务
 │  └─ ffmpeg\ffmpeg.exe   采集、预览、快照、国标推流共用
-├─ config\                首次运行自动生成，可直接编辑
+├─ config\                首次运行从 config\defaults 复制，可直接编辑
 ├─ logs\
 └─ runtime\
 ```
+
+版本库里只提交 `config/defaults/`：`config/*.json` 和 `config/mediamtx.yml` 属于本机运行时配置
+（图片路径、平台 IP、接入密码等），已在 `.gitignore` 中忽略，clone 下来不会带入别人的测试环境。
 
 打包前提：
 

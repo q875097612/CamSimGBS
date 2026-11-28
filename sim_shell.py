@@ -146,7 +146,7 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.6"
 
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {
@@ -1741,7 +1741,7 @@ class App:
         self.traffic = None
         self.traffic_hist = []
 
-        root.title("CamSimGBS")
+        root.title(f"CamSimGBS v{APP_VERSION}")
         icon_path = os.path.join(ASSETS_DIR, "icon.ico")
         if os.path.exists(icon_path):
             try:
@@ -3512,9 +3512,106 @@ class App:
                 "true" if ch.get("audio") else "false",
                 lambda v, i=index: self._apply_channel(
                     i, {"audio": v == "true"}, "通道参数已更新"))
+        self._render_channel_id_row(index)
         if index + 1 < total:
             tk.Frame(self.chan_list, bg=LINE, height=S(1)).pack(
                 fill="x", pady=(S(7), S(0)))
+
+    def _render_channel_id_row(self, index):
+        """每路单独填国标通道 ID：回车或移出焦点即保存。"""
+        row = tk.Frame(self.chan_list, bg=CARD)
+        row.pack(fill="x", padx=(S(26), S(0)), pady=(S(2), S(0)))
+        tk.Label(row, text="国标通道 ID", bg=CARD, fg=MUTED,
+                 font=(FONT, 7)).pack(side="left", padx=(S(0), S(3)))
+        var = tk.StringVar(value=self._gb_channel_id(index))
+        entry = tk.Entry(
+            row, textvariable=var, width=22, relief="flat", bd=0,
+            bg="#ffffff", fg=TEXT, font=(MONO, 8), highlightthickness=1,
+            highlightbackground="#d9dde2", highlightcolor=ACCENT,
+            insertbackground=TEXT)
+        entry.pack(side="left", ipady=S(1), padx=(S(0), S(6)))
+        entry.bind("<Return>", lambda _e, i=index, v=var:
+                   self._apply_channel_id(i, v.get()))
+        entry.bind("<FocusOut>", lambda _e, i=index, v=var:
+                   self._apply_channel_id(i, v.get()))
+        tk.Label(row, text="留空则按基础 ID 递增", bg=CARD, fg=MUTED,
+                 font=(FONT, 7)).pack(side="left")
+
+    def _gb_default_channel_id(self, index):
+        """没单独设置时，按基础通道号末四位递增算出的 ID。"""
+        gb = core.load_json("gb28181.json", {}) or {}
+        base = str((gb.get("channel") or {}).get("id") or "").strip()
+        if base and len(base) >= 4:
+            prefix, tail = base[:-4], base[-4:]
+            try:
+                return f"{prefix}{int(tail) + index:04d}"
+            except ValueError:
+                return base
+        return base
+
+    def _gb_channel_id(self, index):
+        """当前生效的国标通道 ID：通道表里的值优先，否则用递增默认值。"""
+        gb = core.load_json("gb28181.json", {}) or {}
+        items = (gb.get("channel") or {}).get("items") or []
+        if 0 <= index < len(items):
+            cid = str((items[index] or {}).get("id") or "").strip()
+            if cid:
+                return cid
+        return self._gb_default_channel_id(index)
+
+    def _apply_channel_id(self, index, value):
+        """单独设置某一路的国标通道 ID；清空则回到基础 ID 递增。"""
+        value = str(value or "").strip()
+        if value == self._gb_channel_id(index):
+            return
+        if value and not (len(value) == 20 and value.isdigit()):
+            self.cfg_hint.config(
+                text="国标通道 ID 应为 20 位数字，例如 34020000001310000001",
+                fg=BAD)
+            self._render_capture_panel()
+            return
+        gb = core.load_json("gb28181.json", {}) or {}
+        channel = gb.setdefault("channel", {})
+        count = max(1, len(core.source_channels()))
+        items = [dict(item or {}) for item in (channel.get("items") or [])]
+        while len(items) < count:
+            items.append(self._gb_new_item(gb, len(items)))
+        if not value or value == self._gb_default_channel_id(index):
+            items[index].pop("id", None)
+        else:
+            items[index]["id"] = value
+        channel["items"] = items
+        try:
+            core.save_json("gb28181.json", gb)
+        except OSError as exc:
+            self.cfg_hint.config(text=f"保存失败：{exc}", fg=BAD)
+            return
+        core.invalidate_status()
+        self._render_capture_panel()
+        self._restart_gb("通道 ID 已更新")
+
+    def _restart_gb(self, message):
+        """改通道表只影响国标服务，不动采集和其他服务。"""
+        status = self.status or core.status()
+        running = ((status.get("services") or {}).get("gb28181")
+                   or {}).get("running")
+        if not running:
+            self.cfg_hint.config(text=f"{message}，国标服务启动后生效。", fg=OK)
+            return
+        self.cfg_hint.config(text=f"{message}，正在重启国标服务…", fg=MUTED)
+
+        def work():
+            try:
+                core.restart_service("gb28181")
+                core.invalidate_status()
+                self.status = core.status(force=True)
+                self.root.after(0, lambda: self.cfg_hint.config(
+                    text=f"{message}，平台需重新查询目录。", fg=OK))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(0, lambda: self.cfg_hint.config(
+                    text=f"{message}，但国标服务重启失败：{exc}", fg=BAD))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _param_select(self, parent, options, value, command):
         SelectBox(parent, str(value or ""), options, width=9, font_size=8,
@@ -4681,15 +4778,15 @@ class App:
                         OK if running == 3 else MUTED)
         self._set_label(self.side_ip, ip)
         if running == 3 or not active_keys:
-            title_text = "CamSimGBS"
+            title_text = f"CamSimGBS v{APP_VERSION}"
         else:
-            title_text = ("CamSimGBS — "
+            title_text = (f"CamSimGBS v{APP_VERSION} — "
                           + " · ".join(SERVICE_META[key][0]
                                        for key in active_keys))
         if self.root.title() != title_text:
             self.root.title(title_text)
         if self.tray:
-            tip = f"CamSimGBS — {state_text}"
+            tip = f"CamSimGBS v{APP_VERSION} — {state_text}"
             if tip != self._last_tip:
                 self.tray.set_tip(tip)
                 self._last_tip = tip

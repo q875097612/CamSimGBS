@@ -1,0 +1,38 @@
+{
+  "server": {
+    "ip": "127.0.0.1",
+    "port": 8116,
+    "id": "34020000002000000001",
+    "domain": "3402000000"
+  },
+  "device": {
+    "id": "34020000001320000009",
+    "name": "USB Camera",
+    "manufacturer": "USB",
+    "model": "USB-CAM-1080P",
+    "firmware": "1.0.0",
+    "civil_code": "340200",
+    "password": "admin123",
+    "local_port": 15090,
+    "register_expire": 3600,
+    "heartbeat": 60,
+    "position_capability": 1,
+    "longitude": 114.0185,
+    "latitude": 22.541343,
+    "sip_transport": "udp"
+  },
+  "channel": {
+    "id": "34020000001310000001",
+    "name": "USB Camera"
+  },
+  "media": {
+    "rtsp_url": "auto",
+    "payload_type": 96,
+    "protocol_version": "2016"
+  },
+  "catalog": {
+    "batch_bytes": 1200,
+    "batch_items": 0
+  },
+  "device_mode": "nvr"
+}

@@ -14,12 +14,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (os.path.join(HERE, "assets"), "assets"),
-        (os.path.join(HERE, "config", "mediamtx.yml"), "config"),
-        (os.path.join(HERE, "config", "onvif.json"), "config"),
-        (os.path.join(HERE, "config", "gb28181.json"), "config"),
-        (os.path.join(HERE, "config", "recording.json"), "config"),
-        (os.path.join(HERE, "config", "network.json"), "config"),
-        (os.path.join(HERE, "config", "alarm.json"), "config"),
+        (os.path.join(HERE, "config", "defaults"), os.path.join("config", "defaults")),
     ],
     hiddenimports=[
         "onvif.onvif_server",
