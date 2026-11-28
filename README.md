@@ -1,23 +1,73 @@
 # CamSimGBS
 
-把一只普通 USB 摄像头（USB Camera）模拟成标准安防设备，同时提供 **RTSP / ONVIF / GB28181** 三种接入方式，用于对接支持国标GB28181等协议的等上级汇聚平台做联调。
+把一只普通 USB 摄像头（或一张图片、一段视频）模拟成标准安防设备，同时对外提供 **RTSP / ONVIF / GB28181** 三种接入方式。一次采集、三协议共用，用于和上级汇聚平台、NVR、国标平台做联调，不需要真实摄像机。
+
+## 功能特性
+
+| 能力 | 说明 |
+|---|---|
+| **三协议同一路流** | 采集一次，RTSP / ONVIF / GB28181 同时可用；只编码主码流，打开子码流后再编一路辅流 |
+| **多通道混合源** | 最多 8 路，每路可选摄像头 / 图片 / 视频，可混用；每路独立分辨率、帧率、码率、编码器 |
+| **独立通道 ID** | 每个采集通道可单独指定 20 位国标通道编码，也可按基础 ID 自动递增；支持 NVR（1 设备 N 通道）和 IPC（每通道 1 台设备）两种接入形态 |
+| **硬件编码** | `nvenc → qsv → amf → mf → libx264` 自动探测，不可用自动回退 CPU；图片源预缩放，静态画面 4 路整机约 2%~4% CPU |
+| **ONVIF Profile S** | 设备发现、能力查询、主/子码流、PTZ、预置位、事件订阅、快照、RTSP 认证 |
+| **GB28181 全链路** | 注册/心跳、目录分片、实时点播、历史回放、`RecordInfo`、PTZCmd、预置位、移动位置订阅、报警、`ConfigDownload`，支持 2016/2022 |
+| **本地录像** | 模拟 NVR 分片存储，可按容量/天数/磁盘余量清理，平台可查询与回放 |
+| **桌面客户端** | 概览、实时预览监控墙、云台、链路流量、接入地址、配置、日志；常驻托盘 |
+| **低干扰** | 采集进程按安装目录隔离，切换版本不会误接管旧版残留；运行时配置不入库 |
+
+## 界面
+
+<p align="center">
+  <a href="docs/images/overview.png"><img src="docs/images/overview.png" width="470" alt="概览：三协议状态与一键启停"></a>
+  <a href="docs/images/preview.png"><img src="docs/images/preview.png" width="470" alt="实时预览：1/2/4/6/9 分屏监控墙"></a>
+</p>
+<p align="center">
+  <a href="docs/images/capture.png"><img src="docs/images/capture.png" width="470" alt="采集配置：多通道混合源、独立通道 ID"></a>
+  <a href="docs/images/traffic.png"><img src="docs/images/traffic.png" width="470" alt="链路流量：按设备视角统计上下行"></a>
+</p>
+<p align="center">
+  <a href="docs/images/access.png"><img src="docs/images/access.png" width="470" alt="接入信息：RTSP / ONVIF / GB28181 地址一键复制"></a>
+</p>
 
 ## 架构
 
+```mermaid
+flowchart LR
+    SRC["采集源<br/>USB 摄像头 / 图片 / 视频<br/>（每路独立）"]
+    ENC["采集编码<br/>ffmpeg + 硬件编码<br/>H.264 / H.265"]
+    MTX["MediaMTX<br/>RTSP :8554<br/>live / live_N / live_sub"]
+    ONVIF["ONVIF 服务<br/>SOAP :8000<br/>Profile S + PTZ + 事件"]
+    GB["GB28181 服务<br/>SIP :15090<br/>PS/RTP 推流"]
+
+    SRC --> ENC -->|"RTSP 推流"| MTX
+    MTX -->|"RTSP 取流"| ONVIF
+    MTX -->|"RTSP 拉流"| GB
+    ONVIF -->|"SOAP + 取流地址"| UP["上级平台 / NVR / 客户端"]
+    GB -->|"SIP 信令 + RTP 媒体"| UP
+    MTX -->|"RTSP 直播"| UP
+```
+
+控制面与媒体面分离：ONVIF / GB28181 只负责信令和地址协商，实际画面统一由 MediaMTX 提供；GB28181 点播时，国标进程从 MediaMTX 拉 RTSP，再转成 PS/RTP 发给平台。
+
+<details>
+<summary>文本版架构图</summary>
+
 ```
                          ┌── RTSP ──────→ rtsp://<IP>:8554/live（主码流）
-USB Camera ── ffmpeg ──→ MediaMTX        rtsp://<IP>:8554/live_sub（子码流，可选）
-  (MJPG 1080p30)         ├── ONVIF ─────→ http://<IP>:8000/onvif/device_service
+USB Camera / 图片 / 视频 ── ffmpeg ──→ MediaMTX
+  （每路独立采集与编码）                     ├── ONVIF ─────→ http://<IP>:8000/onvif/device_service
                          │                 （SOAP + WS-Security + WS-Discovery）
                          └── GB28181 ───→ SIP 注册到上级平台，INVITE 时拉 RTSP → PS/RTP 推流
 ```
+</details>
 
-只做一次采集；默认只编码主码流，配置页打开「子码流」后同一路信号再编码一路辅流，三种协议共用。
+默认只编码主码流，配置页打开「子码流」后同一路信号再编码一路辅流，三种协议共用。
 
 ## 目录
 
 ```
-usb-camera-sim/
+CamSimGBS/
 ├─ sim_shell.py            桌面客户端（概览/预览/云台/链路/接入/配置/日志）
 ├─ core.py                 服务管理核心（启停、状态、流量汇总）
 ├─ paths.py                路径解析（源码运行与打包后共用）
@@ -74,7 +124,7 @@ usb-camera-sim/
 ## 快速开始
 
 ```powershell
-cd "D:\Claude project\usb-camera-sim"
+cd CamSimGBS
 
 # 推荐：双击 scripts\start-shell.vbs，或执行
 powershell -ExecutionPolicy Bypass -File scripts\start-shell.ps1
@@ -154,44 +204,46 @@ powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 
 | 协议 | 地址 |
 |---|---|
-| RTSP | `rtsp://192.168.1.201:8554/live` |
-| ONVIF | `http://192.168.1.201:8000/onvif/device_service` |
-| 快照 | `http://192.168.1.201:8000/snapshot.jpg` |
+| RTSP | `rtsp://<IP>:8554/live` |
+| ONVIF | `http://<IP>:8000/onvif/device_service` |
+| 快照 | `http://<IP>:8000/snapshot.jpg` |
 | GB28181 | `config\gb28181.json` 里的设备 ID / 平台参数 |
 
-## 对接 EasyNVR
+## 接入上级平台
 
-### 方式一：ONVIF（最简单）
+三种接入方式可以同时开启，按平台支持能力任选。设备地址和当前生效的账号在客户端「接入」页可直接复制。
 
-1. EasyNVR → 设备管理 → 添加设备 → 选择 ONVIF
+### 方式一：ONVIF
+
+1. 在平台的设备管理中选择 **ONVIF** 添加设备
 2. IP 填本机地址，端口填 `8000`
-3. 用户名 `admin`、密码 `admin123`（在配置页可改）
-4. 保存后应能自动拉取主码流 `rtsp://<IP>:8554/live`
+3. 用户名 `admin`、密码 `admin123`（可在配置页修改）
+4. 保存后平台应能自动取到主码流 `rtsp://<IP>:8554/live`
 
-设备默认只返回主码流 Profile `MainStream`（1920×1080）；在配置页打开「子码流」后会再返回 `SubStream`（640×360），平台可用它验证主辅切换。
+设备按配置暴露主码流 Profile（默认 `Profile_Main`，分辨率为配置值）；打开「子码流」后会再暴露子码流 Profile（`Profile_Sub`），平台可用它验证主辅切换。
 
 认证规则：
 
 - 请求里带了 `UsernameToken` 或 HTTP Basic，凭据必须正确，否则返回 HTTP 401。
 - 未带凭据时默认仍放行（方便发现与调试）；把 `auth.require` 设为 `true` 后，除设备信息类查询外全部要求认证。
 
-EasyNVR 若支持自动发现，需保证两台机器在同一网段，且放行 UDP 3702 组播。
+平台若通过 WS-Discovery 自动发现设备，需要两台机器在同一网段，并放行 UDP 3702 组播。
 
 ### 方式二：GB28181（国标）
 
-编辑 `config/gb28181.json`：
+在「配置 → GB28181」填写平台参数，或直接编辑 `config/gb28181.json`：
 
 ```json
 {
   "server": {
-    "ip": "EasyNVR 的 IP",
-    "port": 5060,
+    "ip": "上级平台 SIP 地址",
+    "port": 8116,
     "id": "34020000002000000001",
     "domain": "3402000000"
   },
   "device": {
     "id": "34020000001320000009",
-    "password": "EasyNVR 里设置的接入密码",
+    "password": "平台侧设置的接入密码",
     "local_port": 15090
   },
   "channel": {
@@ -200,18 +252,18 @@ EasyNVR 若支持自动发现，需保证两台机器在同一网段，且放行
 }
 ```
 
-然后重启 GB28181 进程：
+保存后重启 GB28181 服务（客户端里点「重启」或执行下列命令）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1 -WithGB28181
 ```
 
-设备 ID 规则：20 位，第 11–13 位 `132` 表示 IPC；通道 ID 用 `131`。EasyNVR 的 SIP 参数在「平台配置 / 国标级联」里查看。
+设备 ID 规则：20 位，第 11–13 位 `132` 表示 IPC；通道 ID 用 `131`。平台侧的 SIP ID、域和端口以平台配置为准。
 
 ### 方式三：RTSP
 
-EasyNVR 添加 RTSP 拉流地址即可：`rtsp://<IP>:8554/live`。
+平台按 RTSP 拉流地址接入即可：`rtsp://<IP>:8554/live`（多通道为 `live_2`、`live_3` …）。
 
 ## 配置说明
 
@@ -264,7 +316,7 @@ ONVIF 的 `GetCapabilities` / `GetServices` / `GetStreamUri` / `GetSnapshotUri` 
 
 设备接受 `SUBSCRIBE` 移动位置订阅，按 `position_interval` 周期发送 `NOTIFY`（`CmdType=MobilePosition`），经纬度随云台位置产生细微变化，便于平台验证订阅链路。
 
-`ConfigDownload` 返回 `BasicParam`（心跳间隔/次数、`PositionCapability`）。wvp 等平台在设备首次上线时通过该接口读取位置能力，仅靠 DeviceInfo 不够。
+`ConfigDownload` 返回 `BasicParam`（心跳间隔/次数、`PositionCapability`）。部分平台在设备首次上线时通过该接口读取位置能力，仅靠 DeviceInfo 不够。
 
 概览页的「已注册」来自 GB 进程写入的 `runtime/gb_state.json`，带注册有效期：注册成功才为真，服务停止、注册失败或超过有效期立即变回未注册，不再靠日志推断。
 
@@ -276,7 +328,7 @@ SIP 身份地址默认取「到平台的实际出网网卡地址」，多网卡 
 - TCP 是字节流，按 `Content-Length` 分帧；可靠传输不再重传，但保留 32 秒事务超时（注册超时仍会降级为未注册）。
 - `Via` / `Contact` 使用实际连接的本地端口，并带 `transport=tcp`。
 - 连接被平台关闭后自动重连并重新注册；配置页保存后重启 GB28181 服务生效。
-- 平台侧需要开启 TCP 信令（WVP 的 `sip.enable-tcp`）。没开启时日志会显示 `TCP 连接 … 失败` 或长时间无响应，切回 `udp` 即可。
+- 平台侧需要开启 TCP 信令。没开启时日志会显示 `TCP 连接 … 失败` 或长时间无响应，切回 `udp` 即可。
 
 ### 接入形态
 
