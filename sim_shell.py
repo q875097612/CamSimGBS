@@ -1013,6 +1013,7 @@ GB_GROUPS = [
         _field("协议版本", "media.protocol_version", "choice",
                [("2016", "2016"), ("2022", "2022")]),
         _field("RTP 负载", "media.payload_type", "int"),
+        _field("共享推流源", "media.shared_source", "bool"),
         _field("RTSP 源", "media.rtsp_url", "text"),
         _field("位置能力", "device.position_capability", "bool"),
         _field("位置", "device.position", "geo"),

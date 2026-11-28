@@ -53,6 +53,7 @@
 | 能力 | 说明 |
 |---|---|
 | **三协议同一路流** | 采集一次，RTSP / ONVIF / GB28181 同时可用；只编码主码流，打开子码流后再编一路辅流 |
+| **点播共享** | 同一路流被多个通道或多个客户端同时点播时，只拉一次 RTSP、只做一次 PS 封装，各会话独立 SSRC / 端口；新会话从最近关键帧起播，带宽仍按实际点播路数 |
 | **多通道混合源** | 最多 8 路，每路可选摄像头 / 图片 / 视频，可混用；每路独立分辨率、帧率、码率、编码器 |
 | **画面复用** | 通道可复用另一路通道的画面，本地只采集编码一次；平台侧仍是独立通道，通道 ID、名称、厂商、型号、位置各自设置，适合模拟多个设备对准同一场景 |
 | **独立通道 ID** | 每个采集通道可单独指定 20 位国标通道编码，也可按基础 ID 自动递增；支持 NVR（1 设备 N 通道）和 IPC（每通道 1 台设备）两种接入形态 |
@@ -345,6 +346,7 @@ ONVIF 的 `GetCapabilities` / `GetServices` / `GetStreamUri` / `GetSnapshotUri` 
 | `media.rtsp_url` | `auto` = MediaMTX；也可填其他 RTSP 源 |
 | `media.protocol_version` | `2016` 或 `2022`，影响 `X-GB-Ver`、SDP 字段和字符集 |
 | `media.rtp_payload_size` | RTP 负载大小，默认 1200（适配 VPN/隧道 MTU） |
+| `media.shared_source` | 共享推流源，默认 `true`：同一路流被多通道或多客户端点播时只拉一次 RTSP；设为 `false` 退回每会话一个 ffmpeg |
 | `device.position_capability` | 移动位置能力，`1` 表示支持，平台设备详情显示 positionCapability=1 |
 | `device.longitude/latitude` | 上报的经纬度 |
 | `device.position_interval` | 移动位置推送间隔秒数，默认 5 |

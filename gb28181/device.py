@@ -16,6 +16,7 @@ Python 按 1400 字节切块加 RTP 头发给平台。纯视频（H.264），符
 import hashlib
 import json
 import os
+import queue
 import random
 import re
 import socket
@@ -395,6 +396,10 @@ def save_alarm_state():
 MEDIA = CFG["media"]
 RTSP_URL_CFG = MEDIA.get("rtsp_url", "auto")
 PAYLOAD_TYPE = int(MEDIA.get("payload_type", 96))
+# 共享推流源：同一路流被多个通道或多个客户端同时点播时，只拉一次 RTSP、
+# 只做一次 PS 封装，各会话只负责按自己的 SSRC 打 RTP。关掉退回每会话
+# 一个 ffmpeg 的旧行为，便于对比排查。
+SHARED_SOURCE = bool(MEDIA.get("shared_source", True))
 # 可选：平台 SDP 里的收流地址不可达时（多网卡/NAT），强制改写媒体目标 IP
 TARGET_IP_OVERRIDE = MEDIA.get("target_ip") or None
 # RTP 负载大小。VPN / 隧道 MTU 较小时需调低（1200 可适配 1430 MTU 的隧道）
@@ -1372,21 +1377,21 @@ class PSFixer:
     def __init__(self):
         self.buf = b""
 
-    def feed(self, data: bytes) -> bytes:
+    def _split(self, data):
+        """按 PS 包切分，逐包产出 (包字节, 是否视频包)。"""
         self.buf += data
-        out = bytearray()
         while True:
             j = self.buf.find(b"\x00\x00\x01")
             if j < 0:
                 if len(self.buf) > 2:
-                    out += self.buf[:-2]
+                    yield self.buf[:-2], False
                     self.buf = self.buf[-2:]
-                break
+                return
             if j > 0:
-                out += self.buf[:j]
+                yield self.buf[:j], False
                 self.buf = self.buf[j:]
             if len(self.buf) < 6:
-                break
+                return
             sid = self.buf[3]
             if sid == 0xBA:                       # pack header
                 # MPEG-2: 14 bytes, MPEG-1: 12 bytes
@@ -1403,17 +1408,39 @@ class PSFixer:
                     nxt = self.buf.find(b"\x00\x00\x01", 6)
                     n = nxt if nxt > 0 else len(self.buf)
             else:
-                out += self.buf[:3]
+                yield self.buf[:3], False
                 self.buf = self.buf[3:]
                 continue
             if len(self.buf) < n:
-                break
-            pkt = bytearray(self.buf[:n])
-            if 0xE0 <= sid <= 0xEF:
-                pkt[3] = 0xE0
-            out += pkt
+                return
+            pkt = self.buf[:n]
             self.buf = self.buf[n:]
-        return bytes(out)
+            if 0xE0 <= sid <= 0xEF:
+                yield b"\x00\x00\x01\xe0" + pkt[4:], True
+            else:
+                yield pkt, False
+
+    def feed(self, data: bytes) -> bytes:
+        return b"".join(pkt for pkt, _video in self._split(data))
+
+    def feed_packets(self, data: bytes):
+        """返回 [(包字节, 是否视频包)]，共享源用它做 GOP 对齐。"""
+        return list(self._split(data))
+
+
+# H.264 / H.265 关键帧起始（IDR / SPS / VPS）。只看 PES 开头一段，
+# 避免在整帧数据里逐字节搜索。
+_KEY_MARKS = (
+    b"\x00\x00\x01\x65", b"\x00\x00\x01\x67",   # H.264 IDR / SPS
+    b"\x00\x00\x01\x26", b"\x00\x00\x01\x42",   # H.265 IDR / SPS
+    b"\x00\x00\x01\x40",                        # H.265 VPS
+)
+
+
+def _is_key(pkt):
+    """视频 PES 里是否带关键帧起始。"""
+    head = pkt[:2048]
+    return any(mark in head for mark in _KEY_MARKS)
 
 
 STREAM_LOG = os.path.join(LOG_DIR, "gb_stream.log")
@@ -1507,6 +1534,269 @@ def _ps_pump(cmd, snd, ip, port, pt, ssrc, tcp, state, stream):
         if hasattr(err_file, "close"):
             err_file.close()
     return "stop" if stop.is_set() else reason
+
+
+# 共享源会话队列里用哨兵对象通知「源已结束」，避免和 PS 数据混淆
+_SENTINEL = object()
+
+
+class PsSource:
+    """一路流的共享 PS 源。
+
+    同一路流被多个通道或多个客户端点播时，不再每个会话起一个 ffmpeg：
+    只拉一次 RTSP、只做一次 PS 封装，各会话订阅同一份数据，自己按
+    SSRC / 端口打 RTP。新会话从最近的关键帧开始，起播行为和真实设备一致。
+    """
+
+    GOP_LIMIT = 8 * 1024 * 1024   # 从关键帧开始的最大缓存
+    QUEUE_LIMIT = 4096            # 每个会话最多积压的 PS 包数
+    PRE_LIMIT = 64 * 1024         # pack / system header 缓存上限
+
+    def __init__(self, key, cmd):
+        self.key = key
+        self.cmd = cmd
+        self.refs = 0
+        self.subs = []
+        self.lock = threading.Lock()
+        self.stop_flag = threading.Event()
+        self.dead = False
+        self.gop = b""
+        self.pre = b""
+        self.ready = False
+        self.proc = None
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(
+            target=self._run, daemon=True, name=f"ps-src-{self.key}")
+        self.thread.start()
+        log(f"[MEDIA] 共享源启动 {self.key}")
+
+    def stop(self):
+        self.stop_flag.set()
+        self._kill()
+        with self.lock:
+            subs = list(self.subs)
+            self.subs.clear()
+        for sub in subs:
+            try:
+                sub["queue"].put_nowait(_SENTINEL)
+            except queue.Full:
+                pass
+        thread = self.thread
+        if (thread and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=3)
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=self.QUEUE_LIMIT)
+        with self.lock:
+            if self.gop:
+                # 从最近一个 GOP 起点开始，新点播不用等下一个 I 帧
+                try:
+                    q.put_nowait(self.gop)
+                except queue.Full:
+                    pass
+                sub = {"queue": q, "resync": False}
+            else:
+                sub = {"queue": q, "resync": True}
+            self.subs.append(sub)
+        return sub
+
+    def unsubscribe(self, sub):
+        with self.lock:
+            if sub in self.subs:
+                self.subs.remove(sub)
+
+    def _kill(self):
+        proc = self.proc
+        self.proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def _run(self):
+        fixer = PSFixer()
+        err_file = _stream_log_file()
+        restarts = 0
+        while not self.stop_flag.is_set():
+            try:
+                self.proc = subprocess.Popen(
+                    self.cmd, stdout=subprocess.PIPE, stderr=err_file,
+                    bufsize=0, creationflags=CREATE_NO_WINDOW)
+            except OSError as exc:
+                log(f"[MEDIA] 共享源无法启动 {self.key}: {exc}")
+                break
+            while not self.stop_flag.is_set():
+                chunk = self.proc.stdout.read(65536)
+                if not chunk:
+                    break
+                self._publish(fixer.feed_packets(chunk))
+            self._kill()
+            if self.stop_flag.is_set():
+                break
+            restarts += 1
+            if restarts > 3:
+                log(f"[MEDIA] 共享源连续中断，放弃 {self.key}")
+                break
+            log(f"[MEDIA] 共享源中断，第 {restarts} 次重启 {self.key}")
+            time.sleep(1.0)
+        self.dead = True
+        with self.lock:
+            subs = list(self.subs)
+        for sub in subs:
+            try:
+                sub["queue"].put_nowait(_SENTINEL)
+            except queue.Full:
+                pass
+        if hasattr(err_file, "close"):
+            err_file.close()
+
+    def _publish(self, packets):
+        if not packets:
+            return
+        pre = bytearray(self.pre)
+        gop = bytearray(self.gop)
+        ready = self.ready
+        marks = []
+        key_pre = b""
+        for pkt, video in packets:
+            key = video and _is_key(pkt)
+            marks.append((pkt, key))
+            if not video:
+                pre += pkt
+                if len(pre) > self.PRE_LIMIT:
+                    pre = pre[-self.PRE_LIMIT:]
+                continue
+            if key:
+                # 关键帧连同前面的 pack / system header 一起作为新 GOP 起点
+                key_pre = bytes(pre)
+                gop = bytearray(pre) + pkt
+                pre = bytearray()
+                ready = True
+            elif ready:
+                gop += pre + pkt
+                pre = bytearray()
+            if len(gop) > self.GOP_LIMIT:
+                gop = bytearray()
+                ready = False
+        with self.lock:
+            self.pre = bytes(pre)
+            self.gop = bytes(gop)
+            self.ready = ready
+            subs = list(self.subs)
+            for sub in subs:
+                q = sub["queue"]
+                for pkt, key in marks:
+                    if key:
+                        # 关键帧强制对齐：丢掉旧 GOP 积压，补上 pack header
+                        drained = False
+                        try:
+                            while True:
+                                q.get_nowait()
+                                drained = True
+                        except queue.Empty:
+                            pass
+                        if drained and key_pre:
+                            try:
+                                q.put_nowait(key_pre)
+                            except queue.Full:
+                                pass
+                        try:
+                            q.put_nowait(pkt)
+                        except queue.Full:
+                            pass
+                        sub["resync"] = False
+                    elif sub["resync"]:
+                        continue
+                    else:
+                        try:
+                            q.put_nowait(pkt)
+                        except queue.Full:
+                            # 消费者跟不上，丢积压等下一个关键帧重新对齐
+                            sub["resync"] = True
+
+
+SOURCES = {}
+SOURCES_LOCK = threading.Lock()
+
+
+def _acquire_source(path):
+    """按 RTSP 地址共享一路 PS 源；同一路的多个会话共用一次拉流。"""
+    url = _rtsp_url(path)
+    stale = None
+    with SOURCES_LOCK:
+        src = SOURCES.get(url)
+        if src is not None and src.dead:
+            SOURCES.pop(url, None)
+            stale = src
+            src = None
+        if src is None:
+            src = PsSource(url, _live_cmd(path))
+            SOURCES[url] = src
+            src.start()
+        src.refs += 1
+    if stale is not None:
+        stale.stop()
+    return src
+
+
+def _release_source(src):
+    stop_it = False
+    with SOURCES_LOCK:
+        src.refs -= 1
+        if src.refs <= 0 and SOURCES.get(src.key) is src:
+            SOURCES.pop(src.key, None)
+            stop_it = True
+    if stop_it:
+        src.stop()
+
+
+def _run_shared(src, snd, ip, port, pt, ssrc, tcp, state, stream):
+    """订阅共享 PS 源，按本会话的 SSRC / 端口打 RTP。"""
+    sub = src.subscribe()
+    try:
+        while not stream["stop"].is_set() and not src.dead:
+            try:
+                block = sub["queue"].get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if block is _SENTINEL:
+                break
+            for off in range(0, len(block), RTP_PAYLOAD):
+                data = block[off:off + RTP_PAYLOAD]
+                ts = int((time.time() - state["t0"]) * 90000) & 0xFFFFFFFF
+                pkt = (struct.pack("!BBHII", 0x80, pt, state["seq"],
+                                   ts, ssrc) + data)
+                try:
+                    if tcp:
+                        snd.sendall(struct.pack("!H", len(pkt)) + pkt)
+                        sent_bytes = len(pkt) + 2
+                    else:
+                        snd.sendto(pkt, (ip, port))
+                        sent_bytes = len(pkt)
+                except OSError as exc:
+                    log(f"[MEDIA] RTP 发送中断（平台关闭连接或网络不可达）: {exc}")
+                    return "send"
+                _traffic_add(tx=sent_bytes, rtp=len(pkt), packets=1)
+                state["seq"] = (state["seq"] + 1) & 0xFFFF
+                state["sent"] += 1
+            if state["sent"] - state["last_log"] >= 200:
+                state["last_log"] = state["sent"]
+                log(f"[MEDIA] 通道 {stream.get('channel') or '-'} "
+                    f"已发送 {state['sent']} 个 RTP 包")
+    finally:
+        src.unsubscribe(sub)
+    return "stop" if stream["stop"].is_set() else "source"
 
 
 def _media_ready():
@@ -1627,6 +1917,19 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
                     if _ps_pump(cmd, snd, ip, port, pt, ssrc,
                                 tcp, state, stream) in ("stop", "send"):
                         break
+            elif SHARED_SOURCE:
+                src = None
+                try:
+                    src = _acquire_source(path)
+                    _run_shared(src, snd, ip, port, pt, ssrc,
+                                tcp, state, stream)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[MEDIA] 共享源不可用，回退独立拉流: {exc}")
+                    _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
+                             tcp, state, stream)
+                finally:
+                    if src is not None:
+                        _release_source(src)
             else:
                 _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
                          tcp, state, stream)

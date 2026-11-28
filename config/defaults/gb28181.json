@@ -28,7 +28,8 @@
   "media": {
     "rtsp_url": "auto",
     "payload_type": 96,
-    "protocol_version": "2016"
+    "protocol_version": "2016",
+    "shared_source": true
   },
   "catalog": {
     "batch_bytes": 1200,
