@@ -75,8 +75,7 @@ CamSimGBS/
 ├─ CamSimGBS.spec          PyInstaller 打包配置
 ├─ assets/                 应用图标、侧栏 logo 与菜单图标
 ├─ bin/
-│  ├─ mediamtx/            MediaMTX v1.21.4（RTSP 服务）
-│  └─ easygbd/             EasyGBD 官方包（备用方案，未启用）
+│  └─ mediamtx/            MediaMTX v1.21.4（RTSP 服务）
 ├─ config/
 │  └─ defaults/            默认配置模板（随仓库分发，不含本机测试数据）
 │     ├─ mediamtx.yml      RTSP 服务配置
@@ -97,27 +96,17 @@ CamSimGBS/
 │  ├─ start-shell.vbs      双击启动桌面外壳
 │  ├─ start-all.ps1        命令行一键启动
 │  ├─ stop.ps1             停止
-│  ├─ 01-rtsp.ps1          仅启动 RTSP 推流（前台）
-│  ├─ test_discovery.py    测试 WS-Discovery
-│  ├─ shot-page.ps1        按页面截图自检
-│  ├─ click_start.ps1      EasyGBD GUI 辅助（备用）
-│  └─ click_xy.ps1         鼠标点击辅助
-├─ tests/
-│  ├─ mock_platform.py     本地假 GB28181 平台（闭环自测）
-│  ├─ test_ptz.py          云台与流量回归自测
-│  ├─ test_playback.py     回放与 DeviceControl 端到端自测
-│  └─ test_defects.py      认证、双码流、音频/事件、国标预置位回归
+│  └─ 01-rtsp.ps1          仅启动 RTSP 推流（前台）
 └─ logs/                   运行日志
 ```
 
 ## 依赖
 
-`bin/` 下的两个二进制不入库（合计约 295 MB），克隆后需自行放置：
+`bin/mediamtx/` 不入库（约 90 MB），克隆后需自行放置：
 
 | 目录 | 内容 | 来源 |
 |---|---|---|
 | `bin/mediamtx/` | MediaMTX v1.21.4 | https://github.com/bluenviron/mediamtx/releases |
-| `bin/easygbd/` | EasyGBD 官方设备端 | 备用方案，未启用 |
 
 另外需要本机安装 `ffmpeg` 并加入 PATH。
 
@@ -529,37 +518,6 @@ CamSimGBS.exe --stop-all
 CamSimGBS.exe --page=traffic
 ```
 
-## 自测
-
-```powershell
-# 1. 检查 RTSP
-ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/live
-
-# 2. 检查 ONVIF 发现
-python scripts\test_discovery.py
-
-# 3. 检查 GB28181 全流程（本地假平台，40 秒）
-python tests\mock_platform.py
-# 另开一个窗口
-python gb28181\device.py
-
-# 4. 云台与流量回归（需要服务已启动）
-python tests\test_ptz.py
-python tests\test_ptz.py --unit   # 只跑解析和状态机
-
-# 5. 认证、双码流、音频/事件、国标预置位回归
-python tests\test_defects.py
-```
-
-正常时假平台会输出：
-
-```
-registered: True
-RTP packets: 2995 bytes: 4022776
-first PS head: 00 00 01 ba ...
-OK: RTP received
-```
-
 ## 常见问题
 
 **1. 平台能看到设备但不出画面**
@@ -584,7 +542,3 @@ OBS、微信、浏览器会议等可能独占摄像头。先关闭，或改用 `
 
 - `device.id`、`password`、`server.domain` 三者必须与平台一致。
 - 有的平台要求 `local_port` 固定并放行 UDP。
-
-**5. 想直接采集本机摄像头而不经过 RTSP**
-
-`gb28181/device.py` 的 `media.rtsp_url` 可以指向任何 RTSP 源；如需直接采集 USB，可改用 `bin/easygbd` 里的 EasyGBD_Demo（官方 Windows 设备端，支持本机 Camera）。
