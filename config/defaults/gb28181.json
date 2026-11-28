@@ -29,7 +29,9 @@
     "rtsp_url": "auto",
     "payload_type": 96,
     "protocol_version": "2016",
-    "shared_source": true
+    "shared_source": true,
+    "ready_timeout": 2.0,
+    "source_restarts": 10
   },
   "catalog": {
     "batch_bytes": 1200,

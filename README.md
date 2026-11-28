@@ -347,6 +347,8 @@ ONVIF 的 `GetCapabilities` / `GetServices` / `GetStreamUri` / `GetSnapshotUri` 
 | `media.protocol_version` | `2016` 或 `2022`，影响 `X-GB-Ver`、SDP 字段和字符集 |
 | `media.rtp_payload_size` | RTP 负载大小，默认 1200（适配 VPN/隧道 MTU） |
 | `media.shared_source` | 共享推流源，默认 `true`：同一路流被多通道或多客户端点播时只拉一次 RTSP；设为 `false` 退回每会话一个 ffmpeg |
+| `media.ready_timeout` | 点播时等待该路出发布者的秒数，默认 `2`；采集刚重启、`live_N` 还没推上来时，超时回 `480` 而不是接受后 0 包退出 |
+| `media.source_restarts` | 共享源断流后的重连次数，默认 `10`（指数退避，约 37 秒）；覆盖采集重启的十几秒空窗 |
 | `device.position_capability` | 移动位置能力，`1` 表示支持，平台设备详情显示 positionCapability=1 |
 | `device.longitude/latitude` | 上报的经纬度 |
 | `device.position_interval` | 移动位置推送间隔秒数，默认 5 |
@@ -433,8 +435,9 @@ GB28181 平台的 `RecordInfo` 查询、`INVITE` 回放使用的是本地录像�
 - GB28181 目录通道数跟随采集路数，平台可分别点播每一路；点播按 INVITE 里的通道号路由到对应流。
 - 每个通道可以在通道行里单独填「国标通道 ID」（20 位数字），留空则按 GB28181 页「通道 ID」的末四位递增：
   - 单独设置的值写入 `gb28181.json` 的 `channel.items[i].id`，只影响该通道，不动基础通道号；
-  - 回车或点开别处即保存，改动后国标服务会自动重启，平台需要重新查询目录；
-  - 格式不对会提示并还原，不会写入无效 ID。
+  - 采集页的所有修改（来源、参数、画面复用、通道 ID）先暂存在内存，点「保存并应用」才写盘；
+  - 保存后才重启采集和国标服务，避免调一个参数就中断正在运行的点播；
+  - 保存时会校验 ID 格式，不合法会提示，不会写入无效 ID。
 - ONVIF 每路暴露一个主码流 Profile 和一个子码流 Profile：
 
 | 通道 | 主 Profile | 子 Profile |

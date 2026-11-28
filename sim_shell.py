@@ -1717,6 +1717,12 @@ class App:
         self._cfg_key = None
         self.device_lists = {"video": [], "audio": []}
         self.capture_info = {}
+        # 采集页草稿：下拉/输入先改内存，点「保存并应用」才写盘并重启，
+        # 避免调一个参数就整页服务重启、采集和平台点播一起断。
+        self.capture_draft = None
+        self.gb_draft = None
+        self.capture_dirty = False
+        self.gb_dirty = False
         self.proto_icons = {}
         for key in ("rtsp", "onvif", "gb28181"):
             for on in (True, False):
@@ -3180,7 +3186,7 @@ class App:
         dev_top.pack(fill="x")
         tk.Label(dev_top, text="采集设备", bg=CARD, fg=TEXT,
                  font=(FONT, 9, "bold")).pack(side="left")
-        tk.Label(dev_top, text="三种协议共用，选择后立即生效",
+        tk.Label(dev_top, text="三种协议共用，修改后点保存生效",
                  bg=CARD, fg=MUTED, font=(FONT, 8)).pack(
             side="left", padx=(S(8), S(0)))
         self.btn_devices = FlatButton(
@@ -3264,7 +3270,14 @@ class App:
             self.capture_area.pack(fill="both", expand=True,
                                    pady=(S(8), S(0)))
             self.btn_save.pack_forget()
-            self.cfg_hint.config(text="采集设置修改后立即生效")
+            if self.capture_dirty or self.gb_dirty:
+                self.cfg_hint.config(
+                    text="有未保存的修改，点「保存并应用」后生效。",
+                    fg=ACCENT)
+            else:
+                self.cfg_hint.config(
+                    text="修改后点「保存并应用」，保存后再重启对应服务。",
+                    fg=MUTED)
             return
         self.capture_area.pack_forget()
         if not self.config_wrap.winfo_manager():
@@ -3419,8 +3432,41 @@ class App:
     FPS_PRESETS = (30, 25, 20, 15, 10)
     BITRATE_PRESETS = (8000, 4000, 3000, 2000, 1500, 1000, 800)
 
+    def _capture_cfg(self):
+        """采集页草稿：修改先放内存，点保存才写盘并重启。
+
+        通道统一转成列表格式，后续增删和参数修改都在草稿上做，
+        避免旧配置（channels 为数字）在草稿里反复展开。
+        """
+        if getattr(self, "capture_draft", None) is None:
+            cfg = core.load_json("onvif.json", {}) or {}
+            raw = (cfg.get("source") or {}).get("channels")
+            if not isinstance(raw, list):
+                cfg["source"] = {
+                    "channels": [dict(c) for c in core.source_channels()]}
+            self.capture_draft = cfg
+            self.gb_draft = core.load_json("gb28181.json", {}) or {}
+        return self.capture_draft
+
+    def _draft_channels(self):
+        cfg = self._capture_cfg()
+        raw = (cfg.get("source") or {}).get("channels") or []
+        items = [core._norm_channel(item, i)
+                 for i, item in enumerate(raw[:core.MAX_CHANNELS])]
+        return items or [core._norm_channel({}, 0)]
+
+    def _draft_gb(self):
+        self._capture_cfg()
+        return self.gb_draft
+
+    def _mark_capture_dirty(self, message=None):
+        self.capture_dirty = True
+        text = (f"{message}，" if message else "") + \
+            "尚未保存，点「保存并应用」后生效。"
+        self.cfg_hint.config(text=text, fg=ACCENT)
+
     def _render_capture_panel(self):
-        """通道列表：每路独立来源、文件与编码参数。"""
+        """通道列表：每路独立来源、文件与编码参数（从草稿渲染）。"""
         if not hasattr(self, "chan_list"):
             return
         if not self.capture_info:
@@ -3429,8 +3475,8 @@ class App:
             for child in holder.winfo_children():
                 child.destroy()
 
-        cfg = core.load_json("onvif.json", {}) or {}
-        channels = core.source_channels()
+        cfg = self._capture_cfg()
+        channels = self._draft_channels()
         has_camera = any(ch["type"] == "camera" for ch in channels)
         if has_camera:
             if not self.btn_devices.winfo_ismapped():
@@ -3543,28 +3589,48 @@ class App:
                 fill="x", pady=(S(7), S(0)))
 
     def _render_channel_id_row(self, index):
-        """每路单独填国标通道 ID：回车或移出焦点即保存。"""
+        """每路单独填国标通道 ID：输入即进草稿，保存时统一校验。"""
         row = tk.Frame(self.chan_list, bg=CARD)
         row.pack(fill="x", padx=(S(26), S(0)), pady=(S(2), S(0)))
         tk.Label(row, text="国标通道 ID", bg=CARD, fg=MUTED,
                  font=(FONT, 7)).pack(side="left", padx=(S(0), S(3)))
         var = tk.StringVar(value=self._gb_channel_id(index))
+        var.trace_add(
+            "write",
+            lambda *_a, i=index, v=var: self._draft_channel_id(i, v.get()))
         entry = tk.Entry(
             row, textvariable=var, width=22, relief="flat", bd=0,
             bg="#ffffff", fg=TEXT, font=(MONO, 8), highlightthickness=1,
             highlightbackground="#d9dde2", highlightcolor=ACCENT,
             insertbackground=TEXT)
         entry.pack(side="left", ipady=S(1), padx=(S(0), S(6)))
-        entry.bind("<Return>", lambda _e, i=index, v=var:
-                   self._apply_channel_id(i, v.get()))
-        entry.bind("<FocusOut>", lambda _e, i=index, v=var:
-                   self._apply_channel_id(i, v.get()))
         tk.Label(row, text="留空则按基础 ID 递增", bg=CARD, fg=MUTED,
                  font=(FONT, 7)).pack(side="left")
 
+    def _draft_channel_id(self, index, value):
+        """输入过程中只更新草稿，不校验、不重建控件，避免打断输入。"""
+        gb = self._draft_gb()
+        channel = gb.setdefault("channel", {})
+        count = max(1, len(self._draft_channels()))
+        items = [dict(item or {}) for item in (channel.get("items") or [])]
+        while len(items) < count:
+            items.append(self._gb_new_item(gb, len(items)))
+        value = str(value or "").strip()
+        default = self._gb_default_channel_id(index)
+        if not value or value == default:
+            items[index].pop("id", None)
+        else:
+            items[index]["id"] = value
+        channel["items"] = items
+        self.gb_dirty = True
+        self.cfg_hint.config(
+            text="国标通道 ID 已修改，尚未保存，"
+                 "点「保存并应用」后生效。", fg=ACCENT)
+
     def _gb_default_channel_id(self, index):
         """没单独设置时，按基础通道号末四位递增算出的 ID。"""
-        gb = core.load_json("gb28181.json", {}) or {}
+        gb = getattr(self, "gb_draft", None) or \
+            core.load_json("gb28181.json", {}) or {}
         base = str((gb.get("channel") or {}).get("id") or "").strip()
         if base and len(base) >= 4:
             prefix, tail = base[:-4], base[-4:]
@@ -3576,7 +3642,8 @@ class App:
 
     def _gb_channel_id(self, index):
         """当前生效的国标通道 ID：通道表里的值优先，否则用递增默认值。"""
-        gb = core.load_json("gb28181.json", {}) or {}
+        gb = getattr(self, "gb_draft", None) or \
+            core.load_json("gb28181.json", {}) or {}
         items = (gb.get("channel") or {}).get("items") or []
         if 0 <= index < len(items):
             cid = str((items[index] or {}).get("id") or "").strip()
@@ -3584,36 +3651,11 @@ class App:
                 return cid
         return self._gb_default_channel_id(index)
 
-    def _apply_channel_id(self, index, value):
-        """单独设置某一路的国标通道 ID；清空则回到基础 ID 递增。"""
-        value = str(value or "").strip()
-        if value == self._gb_channel_id(index):
-            return
-        if value and not (len(value) == 20 and value.isdigit()):
-            self.cfg_hint.config(
-                text="国标通道 ID 应为 20 位数字，例如 34020000001310000001",
-                fg=BAD)
-            self._render_capture_panel()
-            return
-        gb = core.load_json("gb28181.json", {}) or {}
-        channel = gb.setdefault("channel", {})
-        count = max(1, len(core.source_channels()))
-        items = [dict(item or {}) for item in (channel.get("items") or [])]
-        while len(items) < count:
-            items.append(self._gb_new_item(gb, len(items)))
-        if not value or value == self._gb_default_channel_id(index):
-            items[index].pop("id", None)
-        else:
-            items[index]["id"] = value
-        channel["items"] = items
-        try:
-            core.save_json("gb28181.json", gb)
-        except OSError as exc:
-            self.cfg_hint.config(text=f"保存失败：{exc}", fg=BAD)
-            return
-        core.invalidate_status()
-        self._render_capture_panel()
-        self._restart_gb("通道 ID 已更新")
+    def _mark_gb_dirty(self, message=None):
+        self.gb_dirty = True
+        text = (f"{message}，" if message else "") + \
+            "尚未保存，点「保存并应用」后生效。"
+        self.cfg_hint.config(text=text, fg=ACCENT)
 
     def _restart_gb(self, message):
         """改通道表只影响国标服务，不动采集和其他服务。"""
@@ -3675,6 +3717,14 @@ class App:
         if count >= core.MAX_CHANNELS:
             add.config(state="disabled")
 
+        dirty = bool(self.capture_dirty or self.gb_dirty)
+        FlatButton(
+            box, "保存并应用",
+            kind="primary" if dirty else "secondary",
+            padx=12, pady=2, font_size=8,
+            command=self._save_capture_all).pack(
+            side="right", padx=(S(6), S(0)))
+
         SelectBox(
             box, str(cfg.get("encoder") or "auto").lower(),
             core.ENCODER_CHOICES, width=6, font_size=8,
@@ -3702,8 +3752,8 @@ class App:
             side="left", padx=(S(4), S(0)))
 
     def _apply_channel(self, index, patch, message):
-        cfg = core.load_json("onvif.json", {}) or {}
-        channels = [dict(c) for c in core.source_channels()]
+        cfg = self._capture_cfg()
+        channels = [dict(c) for c in self._draft_channels()]
         if not 0 <= index < len(channels):
             return
         current = channels[index]
@@ -3722,10 +3772,8 @@ class App:
             current.pop(key, None)
         current.update(changed)
         cfg["source"] = {"channels": channels}
-        if not self._save_capture_config(cfg, message):
-            return
+        self._mark_capture_dirty(message)
         self._render_capture_panel()
-        self._restart_capture()
 
     def _apply_channel_reuse(self, index, value):
         """设置或取消画面复用：只共享采集流，目录信息不受影响。"""
@@ -3735,7 +3783,7 @@ class App:
             reuse = None
         if reuse is not None and not 0 <= reuse < index:
             reuse = None
-        channels = core.source_channels()
+        channels = self._draft_channels()
         if not 0 <= index < len(channels):
             return
         if channels[index].get("reuse") == reuse:
@@ -3748,7 +3796,7 @@ class App:
                 f"通道 {index + 1} 复用通道 {reuse + 1} 的画面")
 
     def _apply_channel_type(self, index, kind):
-        channels = core.source_channels()
+        channels = self._draft_channels()
         if 0 <= index < len(channels) and channels[index]["type"] == kind:
             return
         label = {"camera": "摄像头", "image": "图片", "video": "视频"}[kind]
@@ -3758,13 +3806,12 @@ class App:
         self._apply_channel(index, patch, f"通道 {index + 1} 切换为{label}")
 
     def _apply_channel_device(self, index, value):
-        cfg = core.load_json("onvif.json", {}) or {}
+        cfg = self._capture_cfg()
         if str(cfg.get("camera") or "") == str(value):
             return
         cfg["camera"] = value
-        if not self._save_capture_config(cfg, "摄像头已切换"):
-            return
-        self._restart_capture()
+        self._mark_capture_dirty("摄像头已切换")
+        self._render_capture_panel()
 
     def _apply_channel_res(self, index, value):
         if value:
@@ -3775,13 +3822,12 @@ class App:
         self._apply_channel(index, patch, "分辨率已更新")
 
     def _apply_encoder(self, value):
-        cfg = core.load_json("onvif.json", {}) or {}
+        cfg = self._capture_cfg()
         if str(cfg.get("encoder") or "auto") == value:
             return
         cfg["encoder"] = value
-        if not self._save_capture_config(cfg, "编码器已切换"):
-            return
-        self._restart_capture()
+        self._mark_capture_dirty("编码器已切换")
+        self._render_capture_panel()
 
     def _gb_new_item(self, gb, index):
         """构造一条国标目录通道，ID 按基础通道号递增。"""
@@ -3816,9 +3862,9 @@ class App:
         }
 
     def _sync_gb_channel_items(self, index=None):
-        """采集通道增删后同步国标目录，避免目录残留无源通道或少一条。"""
-        count = max(1, len(core.source_channels()))
-        gb = core.load_json("gb28181.json", {}) or {}
+        """采集通道增删后同步国标目录草稿，保存时一起写盘。"""
+        count = max(1, len(self._draft_channels()))
+        gb = self._draft_gb()
         channel = gb.setdefault("channel", {})
         items = list(channel.get("items") or [])
         if index is not None and 0 <= index < len(items):
@@ -3826,15 +3872,12 @@ class App:
         while len(items) < count:
             items.append(self._gb_new_item(gb, len(items)))
         channel["items"] = items[:count]
-        try:
-            core.save_json("gb28181.json", gb)
-        except OSError as exc:
-            log(f"[config] 同步国标通道表失败：{exc}")
+        self.gb_dirty = True
 
     def _add_channel(self):
         """新增通道继承通道 1 的通道级参数，摄像头被占用时默认图片。"""
-        cfg = core.load_json("onvif.json", {}) or {}
-        channels = [dict(c) for c in core.source_channels()]
+        cfg = self._capture_cfg()
+        channels = [dict(c) for c in self._draft_channels()]
         if len(channels) >= core.MAX_CHANNELS:
             return
         base = dict(channels[0])
@@ -3843,15 +3886,13 @@ class App:
         base["audio"] = False
         channels.append(base)
         cfg["source"] = {"channels": channels}
-        if not self._save_capture_config(cfg, f"已添加通道 {len(channels)}"):
-            return
         self._sync_gb_channel_items()
+        self._mark_capture_dirty(f"已添加通道 {len(channels)}")
         self._render_capture_panel()
-        self._restart_capture()
 
     def _remove_channel(self, index):
-        cfg = core.load_json("onvif.json", {}) or {}
-        channels = [dict(c) for c in core.source_channels()]
+        cfg = self._capture_cfg()
+        channels = [dict(c) for c in self._draft_channels()]
         if len(channels) <= 1 or not 0 <= index < len(channels):
             return
         channels.pop(index)
@@ -3868,11 +3909,9 @@ class App:
             if ch.get("reuse") is not None and not 0 <= ch["reuse"] < i:
                 ch.pop("reuse", None)
         cfg["source"] = {"channels": channels}
-        if not self._save_capture_config(cfg, "通道已删除"):
-            return
         self._sync_gb_channel_items(index)
+        self._mark_capture_dirty("通道已删除")
         self._render_capture_panel()
-        self._restart_capture()
 
     def _pick_source_file(self, index, kind):
         if kind == "image":
@@ -3892,26 +3931,63 @@ class App:
                             "模拟源文件已更新")
 
     def _apply_capture(self, key, value):
-        cfg = core.load_json("onvif.json", {}) or {}
+        cfg = self._capture_cfg()
         if str(cfg.get(key) or "") == str(value):
             return
         cfg[key] = value
-        if not self._save_capture_config(cfg, "设备已切换"):
-            return
-        self._restart_capture()
+        self._mark_capture_dirty("设备已切换")
+        self._render_capture_panel()
 
     def _apply_audio(self, value):
-        cfg = core.load_json("onvif.json", {}) or {}
+        cfg = self._capture_cfg()
         audio = dict(cfg.get("audio") or {})
         enabled = value == "true"
         if bool(audio.get("enabled", True)) == enabled:
             return
         audio["enabled"] = enabled
         cfg["audio"] = audio
-        if not self._save_capture_config(
-                cfg, "音频已" + ("开启" if enabled else "关闭")):
+        self._mark_capture_dirty("音频已" + ("开启" if enabled else "关闭"))
+        self._render_capture_panel()
+
+    def _save_capture_all(self):
+        """保存采集页草稿：先写盘，再提示并重启受影响的服务。"""
+        cfg = self._capture_cfg()
+        gb = self.gb_draft
+        capture_dirty = bool(self.capture_dirty)
+        gb_dirty = bool(self.gb_dirty)
+        if not capture_dirty and not gb_dirty:
+            self.cfg_hint.config(text="没有需要保存的修改。", fg=OK)
             return
-        self._restart_capture()
+        if gb_dirty:
+            for item in (gb.get("channel") or {}).get("items") or []:
+                cid = str((item or {}).get("id") or "").strip()
+                if cid and not (len(cid) == 20 and cid.isdigit()):
+                    self.cfg_hint.config(
+                        text=f"国标通道 ID 应为 20 位数字：{cid}", fg=BAD)
+                    return
+        try:
+            if capture_dirty:
+                core.save_json("onvif.json", cfg)
+            if gb_dirty and gb is not None:
+                core.save_json("gb28181.json", gb)
+        except OSError as exc:
+            self.cfg_hint.config(text=f"保存失败：{exc}", fg=BAD)
+            return
+        self.capture_draft = None
+        self.gb_draft = None
+        self.capture_dirty = False
+        self.gb_dirty = False
+        core.invalidate_status()
+        self._cfg_cache_at = 0.0
+        self._render_capture_panel()
+        if capture_dirty:
+            self.cfg_hint.config(text="配置已保存，正在重启采集…", fg=MUTED)
+            self._restart_capture()
+        if gb_dirty:
+            self._restart_gb("国标目录已保存")
+        if not capture_dirty and not gb_dirty:
+            self.cfg_hint.config(
+                text="配置已保存，启动服务后生效。", fg=OK)
 
     def _save_capture_config(self, cfg, message):
         try:
@@ -3938,6 +4014,8 @@ class App:
         if not names:
             self._capture_applied([], core.read_runtime("capture.json") or {})
             return
+
+        core.log(f"[app] 采集配置变更，主动重启 {'、'.join(names)}")
 
         def work():
             errors = []
@@ -4577,6 +4655,7 @@ class App:
 
     def _restart_services(self, services):
         names = "、".join(SERVICE_META[item][0] for item in services)
+        core.log(f"[app] 配置保存确认重启 {'、'.join(services)}")
         self.btn_save.set_loading("重启中", "white")
         self.cfg_hint.config(text=f"正在重启 {names}…", fg=MUTED)
 

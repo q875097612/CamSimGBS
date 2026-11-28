@@ -25,7 +25,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timedelta
 
@@ -404,6 +406,18 @@ SHARED_SOURCE = bool(MEDIA.get("shared_source", True))
 TARGET_IP_OVERRIDE = MEDIA.get("target_ip") or None
 # RTP 负载大小。VPN / 隧道 MTU 较小时需调低（1200 可适配 1430 MTU 的隧道）
 RTP_PAYLOAD = int(MEDIA.get("rtp_payload_size", 1200))
+# 点播前等待该路出发布者的最长时间（秒）。采集刚重启时 MediaMTX 端口
+# 已经通了但 live_N 还没有推流，直接回 200 OK 会变成 0 包退出。
+try:
+    MEDIA_READY_TIMEOUT = max(0.0, float(MEDIA.get("ready_timeout", 2.0)))
+except (TypeError, ValueError):
+    MEDIA_READY_TIMEOUT = 2.0
+# 共享源断流后的自动重连窗口：指数退避，总时长约 40 秒，覆盖采集重启
+try:
+    SRC_RESTART_LIMIT = max(1, int(MEDIA.get("source_restarts", 10)))
+except (TypeError, ValueError):
+    SRC_RESTART_LIMIT = 10
+SRC_RETRY_MAX = 5.0
 # 协议版本：2016 / 2022
 PROTOCOL_VERSION = str(MEDIA.get("protocol_version", "2016"))
 GB_VER = "3.0" if PROTOCOL_VERSION == "2022" else "2.0"
@@ -1640,16 +1654,24 @@ class PsSource:
                 chunk = self.proc.stdout.read(65536)
                 if not chunk:
                     break
+                # 出过数据说明源已正常，重连计数从头算
+                restarts = 0
                 self._publish(fixer.feed_packets(chunk))
             self._kill()
             if self.stop_flag.is_set():
                 break
             restarts += 1
-            if restarts > 3:
-                log(f"[MEDIA] 共享源连续中断，放弃 {self.key}")
+            if restarts > SRC_RESTART_LIMIT:
+                log(f"[MEDIA] 共享源连续中断 {restarts - 1} 次，"
+                    f"放弃 {self.key}")
                 break
-            log(f"[MEDIA] 共享源中断，第 {restarts} 次重启 {self.key}")
-            time.sleep(1.0)
+            # 采集重启时 live_N 可能十几秒后才推上来，用指数退避等它，
+            # 不要 3 秒就放弃导致会话 0 包退出。
+            delay = min(0.5 * (2 ** (restarts - 1)), SRC_RETRY_MAX)
+            log(f"[MEDIA] 共享源中断，第 {restarts} 次重启"
+                f"（{delay:.1f}s 后） {self.key}")
+            if self.stop_flag.wait(delay):
+                break
         self.dead = True
         with self.lock:
             subs = list(self.subs)
@@ -1813,6 +1835,43 @@ def _media_ready():
         return False
 
 
+def _path_ready(path):
+    """MediaMTX 里该路是否已有推流发布者。
+
+    返回 True / False；查询不了（外部 RTSP 源、API 未开）返回 None，
+    调用方按「无法判断」处理，保持旧行为。
+    """
+    if RTSP_URL_CFG not in ("auto", "", None):
+        return None
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:9997/v3/paths/get/"
+                + urllib.parse.quote(str(path), safe=""),
+                timeout=0.8) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as exc:
+        # path 还没被创建/发布，MediaMTX 返回 404，就是明确的「未就绪」
+        return False if exc.code == 404 else None
+    except (OSError, ValueError):
+        return None
+    return bool(data.get("ready"))
+
+
+def _wait_path_ready(path, timeout=None):
+    """等该路出发布者：刚重启的采集需要几秒才能推上来。
+
+    返回 True / False / None（无法判断）。超时仍未就绪返回 False，
+    由 INVITE 决定是回 480 还是继续延迟启动。
+    """
+    limit = MEDIA_READY_TIMEOUT if timeout is None else timeout
+    deadline = time.time() + max(0.0, limit)
+    state = _path_ready(path)
+    while state is False and time.time() < deadline:
+        time.sleep(0.2)
+        state = _path_ready(path)
+    return state
+
+
 def _live_cmd(path="live"):
     return [
         paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
@@ -1890,6 +1949,8 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
     # 一次 INVITE 对应一次推流；媒体连接断开即结束，等待平台重新 INVITE
     state = {"t0": time.time(), "seq": random.randint(0, 65535),
              "sent": 0, "last_log": 0}
+    # 结束原因：source（媒体源没了）/ stop（平台停止）/ send（RTP 发不出去）
+    reason = "source"
     try:
         if tcp:
             try:
@@ -1897,6 +1958,7 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
                 snd.settimeout(10)
             except OSError as exc:
                 log(f"[MEDIA] 连接平台失败: {exc}")
+                reason = "send"
                 return
         else:
             snd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1914,31 +1976,36 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
                     cmd += ["-re", "-f", fmt, "-i", path,
                             "-t", f"{duration:.3f}",
                             "-c:v", "copy", "-an", "-f", "vob", "-"]
-                    if _ps_pump(cmd, snd, ip, port, pt, ssrc,
-                                tcp, state, stream) in ("stop", "send"):
+                    reason = _ps_pump(cmd, snd, ip, port, pt, ssrc,
+                                      tcp, state, stream)
+                    if reason in ("stop", "send"):
                         break
             elif SHARED_SOURCE:
                 src = None
                 try:
                     src = _acquire_source(path)
-                    _run_shared(src, snd, ip, port, pt, ssrc,
-                                tcp, state, stream)
+                    reason = _run_shared(src, snd, ip, port, pt, ssrc,
+                                         tcp, state, stream)
                 except Exception as exc:  # noqa: BLE001
                     log(f"[MEDIA] 共享源不可用，回退独立拉流: {exc}")
-                    _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
-                             tcp, state, stream)
+                    reason = _ps_pump(_live_cmd(path), snd, ip, port, pt,
+                                      ssrc, tcp, state, stream)
                 finally:
                     if src is not None:
                         _release_source(src)
             else:
-                _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
-                         tcp, state, stream)
+                reason = _ps_pump(_live_cmd(path), snd, ip, port, pt, ssrc,
+                                  tcp, state, stream)
         finally:
             try:
                 snd.close()
             except OSError:
                 pass
     finally:
+        # 推流自己结束（源断了/回放推完）而不是平台叫停时，主动结束会话，
+        # 否则平台会一直挂着 dialog 等超时。
+        if reason == "source" and not stream["stop"].is_set():
+            _send_bye(stream)
         with STREAMS_LOCK:
             if STREAMS.get(stream["call_id"]) is stream:
                 STREAMS.pop(stream["call_id"], None)
@@ -1948,7 +2015,8 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
 
 
 def start_stream(ip, port, pt, ssrc, tcp=False, mode="live",
-                 start=None, end=None, path="live", call_id="", channel=""):
+                 start=None, end=None, path="live", call_id="", channel="",
+                 dialog=None):
     """启动一路推流。
 
     同一通道重复点播会替换旧流；不同通道各起一个线程、一个 ffmpeg，
@@ -1967,6 +2035,7 @@ def start_stream(ip, port, pt, ssrc, tcp=False, mode="live",
         "mode": mode,
         "target": f"{ip}:{port}",
         "url": "",
+        "dialog": dict(dialog or {}),
         "start": (start.strftime("%Y-%m-%dT%H:%M:%S")
                   if hasattr(start, "strftime") else None),
         "end": (end.strftime("%Y-%m-%dT%H:%M:%S")
@@ -2006,6 +2075,41 @@ def stop_stream(call_id=None, channel=None):
     if targets:
         _refresh_playback_state()
     return len(targets)
+
+
+def _send_bye(stream):
+    """媒体源彻底不可用时主动结束 SIP 会话。
+
+    平台 BYE、同通道替换、正常停止都不发；只有推流已经无法恢复时才发，
+    避免平台一直挂着会话等 3 分钟才自己清理。
+    """
+    d = stream.get("dialog") or {}
+    call_id = d.get("call_id") or stream.get("call_id")
+    if not call_id:
+        return False
+    to_hdr = d.get("from") or f"<sip:{SERVER_ID}@{SERVER_IP}:{SERVER_PORT}>"
+    from_hdr = d.get("to") or f"<sip:{DEVICE_ID}@{DOMAIN}>"
+    if "tag=" not in from_hdr:
+        from_hdr = f"{from_hdr};tag={TAG}"
+    m = re.match(r"\s*(\d+)", str(d.get("cseq") or ""))
+    cseq = (int(m.group(1)) if m else CSEQ[0]) + 1
+    lines = [
+        f"BYE sip:{SERVER_ID}@{SERVER_IP}:{SERVER_PORT} SIP/2.0",
+        f"Via: {via_value()}",
+        f"From: {from_hdr}",
+        f"To: {to_hdr}",
+        f"Call-ID: {call_id}",
+        f"CSeq: {cseq} BYE",
+        f"Contact: {contact_value()}",
+        "Max-Forwards: 70",
+        f"User-Agent: {UA}",
+        "Content-Length: 0", "", "",
+    ]
+    addr = d.get("addr") or (SERVER_IP, SERVER_PORT)
+    ok = send_request("\r\n".join(lines).encode("utf-8"), addr, name="BYE")
+    log(f"[SIP] 主动发送 BYE 结束会话 通道 {stream.get('channel') or '-'}"
+        "（媒体源不可用）")
+    return ok
 
 
 # --------------------------------------------------------------------------
@@ -2163,6 +2267,15 @@ def handle_request(msg, addr):
             log("[SIP] 媒体源不可用（RTSP/采集未运行），回 488")
             reply(addr, msg, 488, "Not Acceptable Here")
             return
+        if not playback:
+            # MediaMTX 端口通了不代表这一路已经有发布者：采集重启期间
+            # live_N 还要几秒才推上来，此时回 200 OK 会 0 包退出。
+            ready = _wait_path_ready(stream_path)
+            if ready is False:
+                log(f"[SIP] 通道 {channel} 媒体源 {stream_path} 未就绪，"
+                    f"回 480（等待 {MEDIA_READY_TIMEOUT:g}s）")
+                reply(addr, msg, 480, "Temporarily Unavailable")
+                return
         m_line = f"m=video {LOCAL_PORT} {'TCP/RTP/AVP' if tcp else 'RTP/AVP'} {pt}"
         answer_lines = [
             "v=0",
@@ -2185,7 +2298,12 @@ def handle_request(msg, addr):
         start_stream(ip, port, pt, ssrc, tcp,
                      mode="playback" if playback else "live",
                      start=pb_start, end=pb_end, path=stream_path,
-                     call_id=h.get("call-id", ""), channel=channel)
+                     call_id=h.get("call-id", ""), channel=channel,
+                     dialog={"to": h.get("to", ""),
+                             "from": h.get("from", ""),
+                             "call_id": h.get("call-id", ""),
+                             "cseq": h.get("cseq", ""),
+                             "addr": addr})
 
     elif method == "CANCEL":
         call_id = h.get("call-id", "")
