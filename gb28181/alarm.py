@@ -3,7 +3,7 @@
 """GB28181 报警：类型表、品牌画像、报文构造。
 
 类型取值对齐 GB/T 28181-2016 附录 A，并参考海康 / 大华设备常见实现：
-- 视频类报警走 AlarmMethod=5，AlarmType 放在 <Info> 里，wvp 只在这个分支解析类型。
+- 视频类报警走 AlarmMethod=5，AlarmType 放在 <Info> 里，部分平台只在这个分支解析类型。
 - 设备类报警走 AlarmMethod=2/6，AlarmType 放在根节点。
 """
 
@@ -75,7 +75,7 @@ PROFILES = {
     },
 }
 
-# 海康私有扩展：AlarmTypeParam/EventType，wvp 不解析，按常见值带上
+# 海康私有扩展：AlarmTypeParam/EventType，部分平台不解析，按常见值带上
 EVENT_TYPES = {
     "video_loss": 1,
     "motion": 1,

@@ -8,9 +8,7 @@ config/*.json
 config/mediamtx.yml
 
 # 二进制依赖，体积大，按 README 自行准备
-bin/easygbd/
-bin/mediamtx/
-bin/ffmpeg/
+bin/
 
 # 打包产物
 build/

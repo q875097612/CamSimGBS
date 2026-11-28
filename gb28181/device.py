@@ -103,7 +103,7 @@ REGISTER_EXPIRE = int(DEV.get("register_expire", 3600))
 # 平台可能在 200 OK 里给出不同的有效期，按实际值刷新
 register_expires = REGISTER_EXPIRE
 HEARTBEAT = int(DEV.get("heartbeat", 60))
-# wvp 只在心跳参数与库中默认值（60s/3 次）不同时，才把 BasicParam 里的
+# 部分平台只在心跳参数与库中默认值（60s/3 次）不同时，才把 BasicParam 里的
 # PositionCapability 写回设备；默认给 5 次以触发该更新。
 HEARTBEAT_COUNT = max(1, int(DEV.get("heartbeat_count", 5)))
 # 设备是否支持移动位置订阅（0/1），平台据此显示 positionCapability
@@ -934,7 +934,7 @@ def on_device_info(sn):
 
 
 def on_config_download(sn, body=""):
-    """ConfigDownload 应答：wvp 从 BasicParam 读取位置能力等参数。"""
+    """ConfigDownload 应答：部分平台从 BasicParam 读取位置能力等参数。"""
     device_id = _text_of(body, "DeviceID") or DEVICE_ID
     payload = (
         XML_HEAD
@@ -1337,7 +1337,7 @@ def parse_sdp(sdp: str):
 class PSFixer:
     """
     ffmpeg 的 mpeg muxer 会把 H.264 的 PES stream_id 写成 0xE2，
-    而 GB28181 / ZLMediaKit / EasyNVR 的 PS 解析通常只认 0xE0。
+    而常见的 PS 解析器通常只认 0xE0。
     这里按 PS 包边界解析并统一改成 0xE0。
     """
 
