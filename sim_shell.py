@@ -146,7 +146,7 @@ BLACK = "#111417"
 FONT = "Microsoft YaHei UI"
 MONO = "Consolas"
 
-APP_VERSION = "0.2.7"
+APP_VERSION = "0.2.8"
 
 # 按钮样式：底色 / 文字 / 悬停 / 按下 / 边框 / 禁用文字
 BUTTON_STYLES = {

@@ -1,7 +1,7 @@
 # CamSimGBS
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.7-2f81f7?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.2.8-2f81f7?style=flat-square" alt="version">
   <img src="https://img.shields.io/badge/license-MIT-3fb950?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-6e7681?style=flat-square" alt="platform">
   <img src="https://img.shields.io/badge/GB%2FT%2028181-2016%20%2F%202022-6e7681?style=flat-square" alt="gb28181">
