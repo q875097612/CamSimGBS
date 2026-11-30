@@ -20,6 +20,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import socket
 import subprocess
@@ -3850,6 +3851,12 @@ class App:
         head, sep, tail = name.rpartition(" ")
         if sep and tail.isdigit():
             name = head
+        # 新通道的虚拟坐标在通道 1 附近错开，地图上不会叠成一个点。
+        # 方向按黄金角分散，半径随序号递增，再叠一点随机抖动。
+        base_lon = float(base.get("longitude", device.get("longitude", 0)))
+        base_lat = float(base.get("latitude", device.get("latitude", 0)))
+        angle = index * 2.399963 + random.uniform(-0.4, 0.4)
+        radius = 0.0004 + 0.0002 * index + random.uniform(0, 0.00015)
         return {
             "id": cid,
             "name": f"{name} {index + 1}",
@@ -3857,8 +3864,8 @@ class App:
                              or device.get("manufacturer") or "USB"),
             "model": base.get("model") or device.get("model") or "",
             "address": base.get("address") or "",
-            "longitude": base.get("longitude", device.get("longitude", 0)),
-            "latitude": base.get("latitude", device.get("latitude", 0)),
+            "longitude": round(base_lon + radius * math.cos(angle), 6),
+            "latitude": round(base_lat + radius * math.sin(angle), 6),
         }
 
     def _sync_gb_channel_items(self, index=None):
