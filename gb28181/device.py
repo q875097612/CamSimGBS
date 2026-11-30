@@ -1381,65 +1381,92 @@ def parse_sdp(sdp: str):
     }
 
 
-class PSFixer:
+class TsPsMuxer:
+    """把 MPEG-TS 重新封装成 MPEG-PS，一帧一个 PES。
+
+    ffmpeg 的 vob muxer 会把多帧塞进同一个 2048 字节 pack / PES，
+    平台按 PES 取时间戳时多帧共用同一个 PTS，EasyNVR 这类严格实现
+    会出现 dts 不递增、花屏、反复断流。真实 IPC/NVR 的 PS 是每帧
+    一个 PES、每个 PES 带自己的 PTS，这里按同样的结构输出。
+
+    输入用 `-f mpegts`：TS 里 ffmpeg 已经按帧切好 PES 且带 PTS，
+    这里只做 TS → PS 的容器转换，不重新编码。
     """
-    ffmpeg 的 mpeg muxer 会把 H.264 的 PES stream_id 写成 0xE2，
-    而常见的 PS 解析器通常只认 0xE0。
-    这里按 PS 包边界解析并统一改成 0xE0。
-    """
+
+    # MPEG-2 pack header / system header（声明一路 0xE0 视频流）。
+    # SCR 固定为 0，平台只按 pack 边界定位 PES，不依赖 SCR。
+    _PACK = bytes.fromhex("000001BA44001572C4018666CFF8")
+    _SYS = bytes.fromhex("000001BB0009C333670021FFE0E0E6")
 
     def __init__(self):
         self.buf = b""
+        self.pes = bytearray()
+        self.video_pid = None
+        self.header_done = False
+
+    def _wrap(self, pes: bytes):
+        """给一个完整 PES 补 pack / system header，修正 stream_id 与长度。"""
+        if len(pes) < 9 or pes[:3] != b"\x00\x00\x01":
+            return None
+        body = bytearray(pes)
+        body[3] = 0xE0
+        size = len(body) - 6
+        # 超过 16 位上限时按规范写 0（长度未定，到下一个 PES 为止）
+        body[4:6] = size.to_bytes(2, "big") if size <= 0xFFFF else b"\x00\x00"
+        data = bytearray(self._PACK)
+        if not self.header_done:
+            data += self._SYS
+            self.header_done = True
+        data += body
+        return bytes(data)
 
     def _split(self, data):
-        """按 PS 包切分，逐包产出 (包字节, 是否视频包)。"""
+        """按 TS 包解析出整帧 PES，产出 (PS 包, 是否视频包)。"""
         self.buf += data
-        while True:
-            j = self.buf.find(b"\x00\x00\x01")
-            if j < 0:
-                if len(self.buf) > 2:
-                    yield self.buf[:-2], False
-                    self.buf = self.buf[-2:]
-                return
-            if j > 0:
-                yield self.buf[:j], False
-                self.buf = self.buf[j:]
-            if len(self.buf) < 6:
-                return
-            sid = self.buf[3]
-            if sid == 0xBA:                       # pack header
-                # MPEG-2: 14 bytes, MPEG-1: 12 bytes
-                n = 14 if (self.buf[4] & 0xC0) == 0x40 else 12
-            elif sid in (0xBB, 0xBE, 0xBF):       # system header / padding / private2
-                n = 6 + ((self.buf[4] << 8) | self.buf[5])
-            elif sid == 0xB9:                     # program end
-                n = 4
-            elif 0xE0 <= sid <= 0xEF:             # video PES
-                ln = (self.buf[4] << 8) | self.buf[5]
-                if ln:
-                    n = 6 + ln
-                else:
-                    nxt = self.buf.find(b"\x00\x00\x01", 6)
-                    n = nxt if nxt > 0 else len(self.buf)
-            else:
-                yield self.buf[:3], False
-                self.buf = self.buf[3:]
+        out = []
+        while len(self.buf) >= 188:
+            pkt = self.buf[:188]
+            self.buf = self.buf[188:]
+            if pkt[0] != 0x47:
+                # 失步：丢掉半个包，重新找同步字节
+                j = self.buf.find(b"\x47")
+                self.buf = self.buf[j:] if j >= 0 else b""
                 continue
-            if len(self.buf) < n:
-                return
-            pkt = self.buf[:n]
-            self.buf = self.buf[n:]
-            if 0xE0 <= sid <= 0xEF:
-                yield b"\x00\x00\x01\xe0" + pkt[4:], True
-            else:
-                yield pkt, False
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            pusi = pkt[1] & 0x40
+            afc = (pkt[3] >> 4) & 0x3
+            off = 4
+            if afc & 0x2:
+                off += 1 + pkt[4]
+            if not (afc & 0x1) or off >= 188:
+                continue
+            payload = pkt[off:]
+            if self.video_pid is None:
+                if (pusi and len(payload) >= 4
+                        and payload[:3] == b"\x00\x00\x01"
+                        and 0xE0 <= payload[3] <= 0xEF):
+                    self.video_pid = pid
+                else:
+                    continue
+            if pid != self.video_pid:
+                continue
+            if pusi:
+                # 新 PES 起点：上一帧已经完整
+                if self.pes:
+                    ps = self._wrap(bytes(self.pes))
+                    if ps:
+                        out.append((ps, True))
+                self.pes = bytearray(payload)
+            elif self.pes:
+                self.pes += payload
+        return out
 
     def feed(self, data: bytes) -> bytes:
         return b"".join(pkt for pkt, _video in self._split(data))
 
     def feed_packets(self, data: bytes):
         """返回 [(包字节, 是否视频包)]，共享源用它做 GOP 对齐。"""
-        return list(self._split(data))
+        return self._split(data)
 
 
 # H.264 / H.265 关键帧起始（IDR / SPS / VPS）。只看 PES 开头一段，
@@ -1473,6 +1500,38 @@ def _stream_log_file():
         return subprocess.DEVNULL
 
 
+def _pkt_pts(pkt):
+    """取 PS 包里视频 PES 的 PTS（90kHz）；没有则返回 None。"""
+    i = pkt.find(b"\x00\x00\x01\xe0", 14)
+    if i < 0 or len(pkt) < i + 14:
+        return None
+    h = pkt[i:i + 14]
+    if not (h[7] & 0x80):
+        return None
+    return (((h[9] >> 1) & 0x07) << 30) | (h[10] << 22) | \
+           (((h[11] >> 1) & 0x7F) << 15) | (h[12] << 7) | \
+           ((h[13] >> 1) & 0x7F)
+
+
+def _rtp_ts(state, pts):
+    """RTP 时间戳跟随 PES 的 PTS。
+
+    EasyNVR 这类平台直接用 RTP 时间戳给转封装流打时间，按墙钟取整会让
+    相邻帧落到同一毫秒，出现 dts 不递增。PTS 回退（回放换段、源重连）
+    时重新锚定，避免时间戳倒退。
+    """
+    if pts is None:
+        return state.get("ts", 0)
+    last = state.get("last_pts")
+    if last is None or pts < last - 45000:
+        state["pts_base"] = pts
+        state["ts_base"] = state.get("ts", 0)
+    state["last_pts"] = pts
+    ts = (state["ts_base"] + (pts - state["pts_base"])) & 0xFFFFFFFF
+    state["ts"] = ts
+    return ts
+
+
 def _ps_pump(cmd, snd, ip, port, pt, ssrc, tcp, state, stream):
     """启动 ffmpeg 读 PS，切片后作为 RTP 发送。
 
@@ -1493,36 +1552,39 @@ def _ps_pump(cmd, snd, ip, port, pt, ssrc, tcp, state, stream):
     with STREAMS_LOCK:
         stream["proc"] = proc
 
-    fixer = PSFixer()
+    fixer = TsPsMuxer()
     reason = "source"
     try:
         while not stop.is_set():
             chunk = proc.stdout.read(65536)
             if not chunk:
                 break
-            ps = fixer.feed(chunk)
-            if not ps:
+            packets = fixer.feed_packets(chunk)
+            if not packets:
                 continue
-            for off in range(0, len(ps), RTP_PAYLOAD):
-                data = ps[off:off + RTP_PAYLOAD]
-                ts = int((time.time() - state["t0"]) * 90000) & 0xFFFFFFFF
-                pkt = struct.pack("!BBHII", 0x80, pt, state["seq"],
-                                  ts, ssrc) + data
-                try:
-                    if tcp:
-                        frame = struct.pack("!H", len(pkt)) + pkt
-                        snd.sendall(frame)
-                        sent_bytes = len(frame)
-                    else:
-                        snd.sendto(pkt, (ip, port))
-                        sent_bytes = len(pkt)
-                except OSError as exc:
-                    log(f"[MEDIA] RTP 发送中断（平台关闭连接或网络不可达）: {exc}")
-                    reason = "send"
+            for pkt, _video in packets:
+                ts = _rtp_ts(state, _pkt_pts(pkt))
+                for off in range(0, len(pkt), RTP_PAYLOAD):
+                    data = pkt[off:off + RTP_PAYLOAD]
+                    rtp = struct.pack("!BBHII", 0x80, pt, state["seq"],
+                                      ts, ssrc) + data
+                    try:
+                        if tcp:
+                            frame = struct.pack("!H", len(rtp)) + rtp
+                            snd.sendall(frame)
+                            sent_bytes = len(frame)
+                        else:
+                            snd.sendto(rtp, (ip, port))
+                            sent_bytes = len(rtp)
+                    except OSError as exc:
+                        log(f"[MEDIA] RTP 发送中断（平台关闭连接或网络不可达）: {exc}")
+                        reason = "send"
+                        break
+                    _traffic_add(tx=sent_bytes, rtp=len(rtp), packets=1)
+                    state["seq"] = (state["seq"] + 1) & 0xFFFF
+                    state["sent"] += 1
+                if reason == "send":
                     break
-                _traffic_add(tx=sent_bytes, rtp=len(pkt), packets=1)
-                state["seq"] = (state["seq"] + 1) & 0xFFFF
-                state["sent"] += 1
             if reason == "send":
                 break
             if state["sent"] - state["last_log"] >= 200:
@@ -1639,7 +1701,7 @@ class PsSource:
                     pass
 
     def _run(self):
-        fixer = PSFixer()
+        fixer = TsPsMuxer()
         err_file = _stream_log_file()
         restarts = 0
         while not self.stop_flag.is_set():
@@ -1794,22 +1856,22 @@ def _run_shared(src, snd, ip, port, pt, ssrc, tcp, state, stream):
                 continue
             if block is _SENTINEL:
                 break
+            ts = _rtp_ts(state, _pkt_pts(block))
             for off in range(0, len(block), RTP_PAYLOAD):
                 data = block[off:off + RTP_PAYLOAD]
-                ts = int((time.time() - state["t0"]) * 90000) & 0xFFFFFFFF
-                pkt = (struct.pack("!BBHII", 0x80, pt, state["seq"],
+                rtp = (struct.pack("!BBHII", 0x80, pt, state["seq"],
                                    ts, ssrc) + data)
                 try:
                     if tcp:
-                        snd.sendall(struct.pack("!H", len(pkt)) + pkt)
-                        sent_bytes = len(pkt) + 2
+                        snd.sendall(struct.pack("!H", len(rtp)) + rtp)
+                        sent_bytes = len(rtp) + 2
                     else:
-                        snd.sendto(pkt, (ip, port))
-                        sent_bytes = len(pkt)
+                        snd.sendto(rtp, (ip, port))
+                        sent_bytes = len(rtp)
                 except OSError as exc:
                     log(f"[MEDIA] RTP 发送中断（平台关闭连接或网络不可达）: {exc}")
                     return "send"
-                _traffic_add(tx=sent_bytes, rtp=len(pkt), packets=1)
+                _traffic_add(tx=sent_bytes, rtp=len(rtp), packets=1)
                 state["seq"] = (state["seq"] + 1) & 0xFFFF
                 state["sent"] += 1
             if state["sent"] - state["last_log"] >= 200:
@@ -1876,7 +1938,7 @@ def _live_cmd(path="live"):
     return [
         paths.ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp", "-i", _rtsp_url(path),
-        "-c:v", "copy", "-an", "-f", "vob", "-",
+        "-c:v", "copy", "-an", "-f", "mpegts", "-",
     ]
 
 
@@ -1948,7 +2010,8 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
 
     # 一次 INVITE 对应一次推流；媒体连接断开即结束，等待平台重新 INVITE
     state = {"t0": time.time(), "seq": random.randint(0, 65535),
-             "sent": 0, "last_log": 0}
+             "sent": 0, "last_log": 0, "ts": 0, "last_pts": None,
+             "pts_base": 0, "ts_base": 0}
     # 结束原因：source（媒体源没了）/ stop（平台停止）/ send（RTP 发不出去）
     reason = "source"
     try:
@@ -1975,7 +2038,7 @@ def stream_worker(ip, port, pt, ssrc, tcp=False, mode="live",
                            else "mpeg")
                     cmd += ["-re", "-f", fmt, "-i", path,
                             "-t", f"{duration:.3f}",
-                            "-c:v", "copy", "-an", "-f", "vob", "-"]
+                            "-c:v", "copy", "-an", "-f", "mpegts", "-"]
                     reason = _ps_pump(cmd, snd, ip, port, pt, ssrc,
                                       tcp, state, stream)
                     if reason in ("stop", "send"):
